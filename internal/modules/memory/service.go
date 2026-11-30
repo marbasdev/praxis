@@ -84,109 +84,52 @@ func New(db *sql.DB, dbPath string, rtr *router.Router, bus *eventbus.Bus) *Serv
 	}
 }
 
-func (s *Service) touchSentLocked(sessionID string, now time.Time) {
-	if s.sentTouch == nil {
-		s.sentTouch = make(map[string]time.Time)
+func touchBoundedMapLocked[V any](entries map[string]V, touches *map[string]time.Time, key string, now time.Time) {
+	if *touches == nil {
+		*touches = make(map[string]time.Time)
 	}
-	s.sentTouch[sessionID] = now
-	if len(s.sent) <= maxCachedMemorySessions {
+	touchMap := *touches
+	touchMap[key] = now
+	if len(entries) <= maxCachedMemorySessions {
 		return
 	}
-	for sid, ts := range s.sentTouch {
-		if sid != sessionID && now.Sub(ts) > memorySessionIdleTTL {
-			delete(s.sent, sid)
-			delete(s.sentTouch, sid)
+	for k, ts := range touchMap {
+		if k != key && now.Sub(ts) > memorySessionIdleTTL {
+			delete(entries, k)
+			delete(touchMap, k)
 		}
 	}
-	for len(s.sent) > maxCachedMemorySessions {
+	for len(entries) > maxCachedMemorySessions {
 		oldestKey := ""
 		var oldestTime time.Time
-		for sid := range s.sent {
-			if sid == sessionID {
+		for k := range entries {
+			if k == key {
 				continue
 			}
-			ts := s.sentTouch[sid]
+			ts := touchMap[k]
 			if oldestKey == "" || ts.Before(oldestTime) {
-				oldestKey = sid
+				oldestKey = k
 				oldestTime = ts
 			}
 		}
 		if oldestKey == "" {
 			break
 		}
-		delete(s.sent, oldestKey)
-		delete(s.sentTouch, oldestKey)
+		delete(entries, oldestKey)
+		delete(touchMap, oldestKey)
 	}
+}
+
+func (s *Service) touchSentLocked(sessionID string, now time.Time) {
+	touchBoundedMapLocked(s.sent, &s.sentTouch, sessionID, now)
 }
 
 func (s *Service) touchSyncSeenLocked(key string, now time.Time) {
-	if s.syncTouch == nil {
-		s.syncTouch = make(map[string]time.Time)
-	}
-	s.syncTouch[key] = now
-	if len(s.syncSeen) <= maxCachedMemorySessions {
-		return
-	}
-	for k, ts := range s.syncTouch {
-		if k != key && now.Sub(ts) > memorySessionIdleTTL {
-			delete(s.syncSeen, k)
-			delete(s.syncTouch, k)
-		}
-	}
-	for len(s.syncSeen) > maxCachedMemorySessions {
-		oldestKey := ""
-		var oldestTime time.Time
-		for k := range s.syncSeen {
-			if k == key {
-				continue
-			}
-			ts := s.syncTouch[k]
-			if oldestKey == "" || ts.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ts
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(s.syncSeen, oldestKey)
-		delete(s.syncTouch, oldestKey)
-	}
+	touchBoundedMapLocked(s.syncSeen, &s.syncTouch, key, now)
 }
 
 func (s *Service) touchRelCacheLocked(key string, now time.Time) {
-	if s.relTouch == nil {
-		s.relTouch = make(map[string]time.Time)
-	}
-	s.relTouch[key] = now
-	if len(s.relCache) <= maxCachedMemorySessions {
-		return
-	}
-	for k, ts := range s.relTouch {
-		if k != key && now.Sub(ts) > memorySessionIdleTTL {
-			delete(s.relCache, k)
-			delete(s.relTouch, k)
-		}
-	}
-	for len(s.relCache) > maxCachedMemorySessions {
-		oldestKey := ""
-		var oldestTime time.Time
-		for k := range s.relCache {
-			if k == key {
-				continue
-			}
-			ts := s.relTouch[k]
-			if oldestKey == "" || ts.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ts
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(s.relCache, oldestKey)
-		delete(s.relTouch, oldestKey)
-	}
+	touchBoundedMapLocked(s.relCache, &s.relTouch, key, now)
 }
 
 func (s *Service) maybeSweepTransientTables(ctx context.Context) {

@@ -484,7 +484,6 @@ func TestStopDeadlinePartialVerificationFailOpenNoticeAndFailClosed(t *testing.T
 		}
 
 		eval := &contextAwareVerifyEval{
-			delayPerCall: 90 * time.Millisecond,
 			stubEval: stubEval{
 				dec: domain.MutationDecision{
 					Category:    "convention",
@@ -520,7 +519,7 @@ func TestStopDeadlinePartialVerificationFailOpenNoticeAndFailClosed(t *testing.T
 			_ = os.WriteFile(p, []byte(b.String()), 0o600)
 		}
 
-		stopCtx, cancel := context.WithTimeout(context.Background(), 1560*time.Millisecond)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 		defer cancel()
 		stopPayload, _ := json.Marshal(map[string]any{"session_id": "sess-partial", "cwd": repo})
 		out, _, err := st.gr.ExecuteHook(stopCtx, "claude-stop", stopPayload, repo)
@@ -1134,15 +1133,15 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 
 		parent := t.TempDir()
 		repoZombie := filepath.Join(parent, "zombie-repo")
+		repoClean := filepath.Join(parent, "clean-srv")
 		repoA := filepath.Join(parent, "alpha-srv")
 		repoB := filepath.Join(parent, "beta-srv")
-		for _, d := range []string{repoZombie, repoA, repoB} {
+		for _, d := range []string{repoZombie, repoClean, repoA, repoB} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
 
-		// Turn 1: edit zombie-repo with empty prompt in PreToolUse and never invoke Stop (simulating timeout).
 		zombieFile := filepath.Join(repoZombie, "stale.go")
 		_ = os.WriteFile(zombieFile, []byte("package z\n"), 0o600)
 		preZombie, _ := json.Marshal(map[string]any{
@@ -1154,7 +1153,6 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 		_, _, _ = st.gr.ExecuteHook(ctx, "claude-pretool", preZombie, repoA)
 		_ = os.WriteFile(zombieFile, []byte("package z\nfunc z() { FORBIDDEN_GLOBAL_CALL() }\n"), 0o600)
 
-		// Turn 2 starts on repoA: must purge zombie-repo pending edit across scopes.
 		turn2, _ := json.Marshal(map[string]any{
 			"session_id": "sess-multi",
 			"cwd":        repoA,
@@ -1162,17 +1160,16 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 		})
 		_, _, _ = st.gr.ExecuteHook(ctx, "claude-turn", turn2, repoA)
 
-		// Edit a large clean file in repoA (fills its own chunk) + 9 violating files in repoA + 1 violating file in repoB.
-		cleanPad := filepath.Join(repoA, "clean_large.go")
-		_ = os.WriteFile(cleanPad, []byte("package a\n"), 0o600)
+		cleanFile := filepath.Join(repoClean, "clean.go")
+		_ = os.WriteFile(cleanFile, []byte("package c\n"), 0o600)
 		preClean, _ := json.Marshal(map[string]any{
 			"session_id": "sess-multi",
 			"cwd":        repoA,
 			"tool_name":  "Edit",
-			"tool_input": map[string]any{"file_path": cleanPad},
+			"tool_input": map[string]any{"file_path": cleanFile},
 		})
 		_, _, _ = st.gr.ExecuteHook(ctx, "claude-pretool", preClean, repoA)
-		_ = os.WriteFile(cleanPad, []byte("package a\n"+strings.Repeat("func cleanLine() int { return 42 }\n", 110)), 0o600)
+		_ = os.WriteFile(cleanFile, []byte("package c\nfunc ok() int { return 42 }\n"), 0o600)
 
 		for i := 1; i <= 9; i++ {
 			f := filepath.Join(repoA, fmt.Sprintf("bad_%02d.go", i))
@@ -1206,8 +1203,8 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 		if strings.Contains(stopOut, "zombie-repo") || strings.Contains(stopOut, "stale.go") {
 			t.Fatalf("expected Turn 1 cross-scope zombie edit to be purged on Turn 2 start, got:\n%s", stopOut)
 		}
-		if strings.Contains(stopOut, "clean_large.go") {
-			t.Fatalf("expected non-violating chunk file clean_large.go excluded from Touched files, got:\n%s", stopOut)
+		if strings.Contains(stopOut, "clean-srv") || strings.Contains(stopOut, "clean.go") {
+			t.Fatalf("expected non-violating scope file clean.go excluded from Touched files, got:\n%s", stopOut)
 		}
 		if cnt := strings.Count(stopOut, "Never call FORBIDDEN_GLOBAL_CALL"); cnt != 1 {
 			t.Fatalf("expected global rule violation deduplicated to 1 line across scopes, got %d in:\n%s", cnt, stopOut)

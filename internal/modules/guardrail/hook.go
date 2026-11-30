@@ -18,12 +18,6 @@ type hookWorkspaceTarget struct {
 	RootDir string
 }
 
-func isValidProjectDir(dir string) bool {
-	clean := filepath.Clean(dir)
-	home, _ := os.UserHomeDir()
-	return clean != "." && clean != filepath.Dir(clean) && filepath.VolumeName(clean) != clean && clean != filepath.Clean(home)
-}
-
 func scopeAndRepoFromPath(rawPath string) (string, string) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
@@ -36,7 +30,7 @@ func scopeAndRepoFromPath(rawPath string) (string, string) {
 	if sc, repoDir := git.CanonicalScope(context.Background(), dir); sc != "" {
 		return sc, repoDir
 	}
-	if isValidProjectDir(dir) {
+	if domain.IsValidProjectDir(dir) {
 		base := strings.ToLower(domain.CanonicalPathBase(dir))
 		if base != "" {
 			return "project:" + base, ""
@@ -84,7 +78,7 @@ func resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEvent, fallback
 		}
 		repo := git.ResolveRoot(cwd)
 		root := repo
-		if root == "" && cwd != "" && isValidProjectDir(cwd) {
+		if root == "" && cwd != "" && domain.IsValidProjectDir(cwd) {
 			root = filepath.Clean(cwd)
 		}
 		return []hookWorkspaceTarget{{Scope: sc, RepoDir: repo, RootDir: root}}, resolveHookSessionID(ctx, ev, sc)
@@ -99,7 +93,7 @@ func resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEvent, fallback
 		}
 		seen[sc] = true
 		root := repo
-		if root == "" && isValidProjectDir(raw) {
+		if root == "" && domain.IsValidProjectDir(raw) {
 			root = filepath.Clean(raw)
 		}
 		targets = append(targets, hookWorkspaceTarget{Scope: sc, RepoDir: repo, RootDir: root})
@@ -154,16 +148,17 @@ func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets
 		preset *hookWorkspaceTarget
 	}
 	var refRoots []refEntry
+	var refDirs []string
 	seenRef := make(map[string]bool)
 	addRef := func(raw string, preset *hookWorkspaceTarget) {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || !isValidProjectDir(trimmed) {
+		if !domain.IsValidProjectDir(raw) {
 			return
 		}
-		c := filepath.Clean(trimmed)
+		c := filepath.Clean(strings.TrimSpace(raw))
 		if !seenRef[c] {
 			seenRef[c] = true
 			refRoots = append(refRoots, refEntry{dir: c, preset: preset})
+			refDirs = append(refDirs, c)
 		}
 	}
 	for i := range targets {
@@ -187,25 +182,8 @@ func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets
 		}
 	}
 
-	for _, entry := range refRoots {
-		cleanWP := entry.dir
-		parent := filepath.Dir(cleanWP)
-		if parent == "." || parent == cleanWP || parent == filepath.Dir(parent) || filepath.VolumeName(parent) == parent {
-			continue
-		}
-		rel, err := filepath.Rel(parent, cleanTool)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-			continue
-		}
-		slashed := filepath.ToSlash(rel)
-		if !strings.Contains(slashed, "/") {
-			continue
-		}
-		seg := strings.SplitN(slashed, "/", 2)[0]
-		if base := strings.ToLower(domain.CanonicalPathBase(seg)); base != "" {
-			sibRoot := filepath.Join(parent, seg)
-			return hookWorkspaceTarget{Scope: "project:" + base, RootDir: sibRoot}
-		}
+	if sibScope, sibRoot := domain.InferSiblingProjectRoot(cleanTool, refDirs); sibScope != "" {
+		return hookWorkspaceTarget{Scope: sibScope, RootDir: sibRoot}
 	}
 	return fallback
 }

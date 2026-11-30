@@ -176,34 +176,6 @@ func (s *Service) loadPendingTurnEdits(ctx context.Context, sid string) ([]pendi
 	return out, rows.Err()
 }
 
-func displayEditPath(filePath, repoDir, fallbackCwd string, multiRoot bool) string {
-	if repoDir != "" && filepath.IsAbs(filePath) {
-		cleanRepo := filepath.Clean(repoDir)
-		if rel, err := filepath.Rel(cleanRepo, filePath); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			slashed := filepath.ToSlash(rel)
-			needPrefix := multiRoot
-			if !needPrefix && fallbackCwd != "" {
-				cleanCwd := filepath.Clean(fallbackCwd)
-				if cleanCwd != cleanRepo && !strings.HasPrefix(cleanCwd, cleanRepo+string(filepath.Separator)) {
-					needPrefix = true
-				}
-			}
-			if needPrefix {
-				if base := filepath.Base(cleanRepo); base != "" && base != "." && base != string(filepath.Separator) {
-					return base + "/" + slashed
-				}
-			}
-			return slashed
-		}
-	}
-	if fallbackCwd != "" && filepath.IsAbs(filePath) {
-		if rel, err := filepath.Rel(filepath.Clean(fallbackCwd), filePath); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return filepath.ToSlash(filePath)
-}
-
 func diffPendingTurnEdit(ctx context.Context, e pendingTurnEdit, displayPath string) string {
 	fallback := func() string {
 		if e.FallbackSnippet == "" {
@@ -358,7 +330,7 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 				if scopeTurnInput == "" && e.TurnInput != "" {
 					scopeTurnInput = e.TurnInput
 				}
-				label := displayEditPath(e.FilePath, e.RepoDir, cwd, multiRoot)
+				label := domain.FormatScopedRelPath(e.FilePath, e.RepoDir, cwd, multiRoot)
 				diff := diffPendingTurnEdit(ctx, e, label)
 				if diff == "" {
 					continue

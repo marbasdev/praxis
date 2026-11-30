@@ -6,6 +6,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -252,4 +253,90 @@ func CanonicalProjectSlugFromRemote(rawURL string) string {
 	base = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".git")
 	base = strings.ReplaceAll(base, " ", "-")
 	return base
+}
+
+func sameCleanPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func hasPathPrefix(target, dir string) bool {
+	prefix := dir + string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		return len(target) >= len(prefix) && strings.EqualFold(target[:len(prefix)], prefix)
+	}
+	return strings.HasPrefix(target, prefix)
+}
+
+func isOutsideRel(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func IsValidProjectDir(dir string) bool {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	home, _ := os.UserHomeDir()
+	return clean != "." && clean != filepath.Dir(clean) && filepath.VolumeName(clean) != clean && !sameCleanPath(clean, filepath.Clean(home))
+}
+
+func InferSiblingProjectRoot(targetAbs string, refRoots []string) (scope, rootDir string) {
+	if targetAbs == "" {
+		return "", ""
+	}
+	for _, ref := range refRoots {
+		if !IsValidProjectDir(ref) {
+			continue
+		}
+		cleanRef := filepath.Clean(strings.TrimSpace(ref))
+		parent := filepath.Dir(cleanRef)
+		if parent == "." || parent == cleanRef || parent == filepath.Dir(parent) || filepath.VolumeName(parent) == parent {
+			continue
+		}
+		rel, err := filepath.Rel(parent, targetAbs)
+		if err != nil || rel == "." || isOutsideRel(rel) {
+			continue
+		}
+		slashed := filepath.ToSlash(rel)
+		if !strings.Contains(slashed, "/") {
+			continue
+		}
+		seg := strings.SplitN(slashed, "/", 2)[0]
+		if base := strings.ToLower(CanonicalPathBase(seg)); base != "" {
+			return "project:" + base, filepath.Join(parent, seg)
+		}
+	}
+	return "", ""
+}
+
+func FormatScopedRelPath(filePath, rootDir, fallbackCwd string, forceRepoPrefix bool) string {
+	if rootDir != "" && filepath.IsAbs(filePath) {
+		cleanRoot := filepath.Clean(strings.TrimSpace(rootDir))
+		if rel, err := filepath.Rel(cleanRoot, filePath); err == nil && rel != "." && !isOutsideRel(rel) {
+			slashed := filepath.ToSlash(rel)
+			needPrefix := forceRepoPrefix
+			if !needPrefix && strings.TrimSpace(fallbackCwd) != "" {
+				cleanCwd := filepath.Clean(strings.TrimSpace(fallbackCwd))
+				if !sameCleanPath(cleanCwd, cleanRoot) && !hasPathPrefix(cleanCwd, cleanRoot) {
+					needPrefix = true
+				}
+			}
+			if needPrefix {
+				if base := filepath.Base(cleanRoot); base != "" && base != "." && base != string(filepath.Separator) {
+					return base + "/" + slashed
+				}
+			}
+			return slashed
+		}
+	}
+	if IsValidProjectDir(fallbackCwd) && filepath.IsAbs(filePath) {
+		if rel, err := filepath.Rel(filepath.Clean(strings.TrimSpace(fallbackCwd)), filePath); err == nil && rel != "." && !isOutsideRel(rel) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(filePath)
 }

@@ -205,8 +205,7 @@ func resolveClientScopeAndRoot(ctx context.Context, rawPath string) (string, str
 		return sc, root
 	}
 	clean := filepath.Clean(p)
-	home, _ := os.UserHomeDir()
-	if clean != "." && clean != filepath.Dir(clean) && filepath.VolumeName(clean) != clean && clean != filepath.Clean(home) {
+	if domain.IsValidProjectDir(clean) {
 		if base := strings.ToLower(domain.CanonicalPathBase(clean)); base != "" {
 			return "project:" + base, ""
 		}
@@ -674,56 +673,15 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 				}
 			}
 			if !matched {
-				home, _ := os.UserHomeDir()
-				cleanHome := filepath.Clean(home)
-				for _, ref := range refRoots {
-					if ref == cleanHome {
-						continue
-					}
-					parent := filepath.Dir(ref)
-					if parent == "." || parent == ref || parent == filepath.Dir(parent) || filepath.VolumeName(parent) == parent {
-						continue
-					}
-					rel, err := filepath.Rel(parent, targetAbs)
-					if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-						continue
-					}
-					slashed := filepath.ToSlash(rel)
-					if !strings.Contains(slashed, "/") {
-						continue
-					}
-					seg := strings.SplitN(slashed, "/", 2)[0]
-					if base := strings.ToLower(domain.CanonicalPathBase(seg)); base != "" {
-						targetScope = "project:" + base
-						targetRepo = ""
-						targetRoot = filepath.Join(parent, seg)
-						break
-					}
+				if sibScope, sibRoot := domain.InferSiblingProjectRoot(targetAbs, refRoots); sibScope != "" {
+					targetScope = sibScope
+					targetRepo = ""
+					targetRoot = sibRoot
 				}
 			}
 		}
-		if targetRoot != "" {
-			if rel, err := filepath.Rel(targetRoot, targetAbs); err == nil && !strings.HasPrefix(rel, "..") {
-				slashed := filepath.ToSlash(rel)
-				cleanRoot := filepath.Clean(targetRoot)
-				needPrefix := len(cc.CanonicalScopes) > 1 || targetScope != primaryScope
-				if !needPrefix && cwd != "" {
-					cleanCwd := filepath.Clean(cwd)
-					if cleanCwd != cleanRoot && !strings.HasPrefix(cleanCwd, cleanRoot+string(filepath.Separator)) {
-						needPrefix = true
-					}
-				}
-				if needPrefix {
-					if base := filepath.Base(cleanRoot); base != "" && base != "." && base != string(filepath.Separator) {
-						slashed = base + "/" + slashed
-					}
-				}
-				cc.TargetRelPath = slashed
-			}
-		}
-		if cc.TargetRelPath == "" {
-			cc.TargetRelPath = filepath.ToSlash(targetAbs)
-		}
+		forcePrefix := len(cc.CanonicalScopes) > 1 || targetScope != primaryScope
+		cc.TargetRelPath = domain.FormatScopedRelPath(targetAbs, targetRoot, cwd, forcePrefix)
 	}
 	cc.TargetScope = targetScope
 

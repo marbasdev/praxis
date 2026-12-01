@@ -798,6 +798,18 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 				cc.RemoteManagedEdit = true
 			}
 		} else {
+			if targetRepo != "" && domain.HasShellRepoMutation(peek.ToolInput) {
+				if dirtyRels, err := git.DirtyPaths(ctx, targetRepo); err == nil {
+					forcePfx := len(cc.CanonicalScopes) > 1 || targetScope != primaryScope
+					for _, rel := range dirtyRels {
+						dAbs := filepath.Clean(filepath.Join(targetRepo, filepath.FromSlash(rel)))
+						dDisp := clientHookDisplayPath(dAbs, domain.FormatScopedRelPath(dAbs, targetRepo, cwd, forcePfx))
+						config.RecordClientTurnBaseline(dataDir, effSID, targetScope, dAbs, dDisp)
+					}
+				}
+				config.RecordClientRepoWatch(dataDir, effSID, targetScope, targetRepo)
+				cc.RemoteManagedEdit = true
+			}
 			cc.TranscriptAssistantTail = config.ReadTranscriptAssistantTail(peek.TranscriptPath)
 		}
 	case domain.HookPhaseStop:

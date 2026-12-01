@@ -252,6 +252,20 @@ var multiFileRefactorVerbs = map[string]bool{
 	"fix_all_in_file":    true,
 }
 
+var orderedExternalMCPVerbs = append([]string{
+	"rename_memory",
+	"store_memory",
+	"edit_memory",
+	"remember",
+}, orderedFileEditVerbs...)
+
+func isPraxisMCPTool(lower string) bool {
+	return strings.HasPrefix(lower, "mcp__praxis__") ||
+		strings.HasPrefix(lower, "mcp__praxis_mcp__") ||
+		strings.HasPrefix(lower, "mcp__plugin_praxis_") ||
+		strings.HasPrefix(lower, "mcp_praxis_")
+}
+
 func resolveToolVerb(name string) (verb string, isMCP bool) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
@@ -264,7 +278,7 @@ func resolveToolVerb(name string) (verb string, isMCP bool) {
 		return lower, true
 	}
 	if strings.HasPrefix(lower, "mcp_") {
-		for _, v := range orderedFileEditVerbs {
+		for _, v := range orderedExternalMCPVerbs {
 			if strings.HasSuffix(lower, "_"+v) && len(lower) > len("mcp__")+len(v) {
 				return v, true
 			}
@@ -284,11 +298,11 @@ func UnwrapToolCall(rawName string, rawArgs map[string]any) (toolName string, to
 		if inner == nil {
 			inner = rawArgs
 		}
-		if srv != "" && sub != "" {
-			return "mcp__" + srv + "__" + sub, inner, true
+		if srv == "" {
+			srv = "external"
 		}
 		if sub != "" {
-			return sub, inner, true
+			return "mcp__" + srv + "__" + sub, inner, true
 		}
 		return trimmed, inner, true
 	}
@@ -313,6 +327,249 @@ func IsMultiFileRefactorTool(name string, toolIn map[string]any) bool {
 		}
 	}
 	return false
+}
+
+var allowedExternalSessionRememberOps = map[string]bool{
+	"note":             true,
+	"notebook":         true,
+	"notebook_used":    true,
+	"risk_ack":         true,
+	"suppress_finding": true,
+}
+
+func IsExternalDurableMemoryWrite(name string, toolIn map[string]any) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if isPraxisMCPTool(lower) {
+		return false
+	}
+	verb, isMCP := resolveToolVerb(lower)
+	if !isMCP {
+		return false
+	}
+	switch verb {
+	case "store_memory", "edit_memory", "rename_memory":
+		return true
+	case "remember":
+		op := strings.ToLower(mapStrArg(toolIn, "operation", "Operation"))
+		if op == "" {
+			if inner := mapObjArg(toolIn, "arguments", "Arguments"); inner != nil {
+				op = strings.ToLower(mapStrArg(inner, "operation", "Operation"))
+			}
+		}
+		return !allowedExternalSessionRememberOps[op]
+	}
+	return false
+}
+
+var readOnlyGortexFacades = map[string]bool{
+	"explore":      true,
+	"search":       true,
+	"read":         true,
+	"relations":    true,
+	"trace":        true,
+	"analyze":      true,
+	"change":       true,
+	"recall":       true,
+	"workspace":    true,
+	"response":     true,
+	"capabilities": true,
+}
+
+func baseExecName(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), `"'( `)
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.TrimSuffix(strings.ToLower(s), ".exe")
+}
+
+var gortexValueFlags = map[string]bool{
+	"-o": true, "--out": true, "--output": true,
+	"--arg": true, "--repo": true, "--project": true, "--config": true, "--format": true,
+}
+
+func ClassifyExternalGraphCLI(bin string, fields []string) (isReadOnly, isRepoMutate, isDurableMemWrite bool) {
+	if baseExecName(bin) != "gortex" || len(fields) < 2 {
+		return false, false, false
+	}
+	hasOutFlag := false
+	hasDryFlag := false
+	rememberOp := ""
+	var pos []string
+	for i := 1; i < len(fields); i++ {
+		a := strings.Trim(fields[i], `"'`)
+		if a == "" {
+			continue
+		}
+		if a == "-o" || a == "--out" || a == "--output" ||
+			strings.HasPrefix(a, "-o=") || strings.HasPrefix(a, "--out=") || strings.HasPrefix(a, "--output=") {
+			hasOutFlag = true
+		}
+		if a == "--dry" || a == "--dry-run" {
+			hasDryFlag = true
+		}
+		var argKV string
+		if (a == "--arg") && i+1 < len(fields) {
+			i++
+			argKV = strings.Trim(fields[i], `"'`)
+		} else if strings.HasPrefix(a, "--arg=") {
+			argKV = strings.Trim(strings.TrimPrefix(a, "--arg="), `"'`)
+		}
+		if argKV != "" {
+			if k, v, ok := strings.Cut(argKV, "="); ok {
+				kl := strings.ToLower(strings.TrimSpace(k))
+				vl := strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
+				if kl == "dry_run" && vl == "true" {
+					hasDryFlag = true
+				}
+				if kl == "operation" {
+					rememberOp = vl
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if gortexValueFlags[a] && i+1 < len(fields) {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, strings.ToLower(strings.TrimSpace(a)))
+	}
+	if len(pos) == 0 {
+		return false, false, false
+	}
+	sub := pos[0]
+	switch sub {
+	case "version", "savings", "doctor", "status":
+		return !hasOutFlag, false, false
+	case "daemon":
+		if len(pos) >= 2 && pos[1] == "status" {
+			return !hasOutFlag, false, false
+		}
+	case "memory":
+		if len(pos) >= 2 {
+			switch pos[1] {
+			case "query", "surface":
+				return !hasOutFlag, false, false
+			case "store":
+				return false, false, true
+			}
+		}
+	case "call":
+		if len(pos) < 2 {
+			return false, false, false
+		}
+		opTool := pos[1]
+		if readOnlyGortexFacades[opTool] {
+			return !hasOutFlag, false, false
+		}
+		if canonicalFileEditVerbs[opTool] {
+			return false, !hasDryFlag, false
+		}
+		switch opTool {
+		case "store_memory", "edit_memory", "rename_memory":
+			return false, false, true
+		case "remember":
+			return false, false, !allowedExternalSessionRememberOps[rememberOp]
+		}
+	}
+	return false, false, false
+}
+
+func splitShellCommandSegments(raw string) [][]string {
+	var segs [][]string
+	var curTok strings.Builder
+	var curSeg []string
+	var quote byte
+	escaped := false
+
+	flushTok := func() {
+		if curTok.Len() > 0 {
+			curSeg = append(curSeg, curTok.String())
+			curTok.Reset()
+		}
+	}
+	flushSeg := func() {
+		flushTok()
+		if len(curSeg) > 0 {
+			segs = append(segs, curSeg)
+			curSeg = nil
+		}
+	}
+
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			curTok.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			curTok.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			quote = c
+		case ' ', '\t', '\r':
+			flushTok()
+		case ';', '\n', '(', ')':
+			flushSeg()
+		case '&', '|':
+			flushSeg()
+			if i+1 < len(raw) && raw[i+1] == c {
+				i++
+			}
+		default:
+			curTok.WriteByte(c)
+		}
+	}
+	flushSeg()
+	return segs
+}
+
+func scanShellGraphSegments(toolIn map[string]any) (anyMutate, anyMemWrite bool) {
+	raw := mapStrArg(toolIn, "command", "CommandLine")
+	if raw == "" {
+		return false, false
+	}
+	for _, fields := range splitShellCommandSegments(raw) {
+		for len(fields) > 0 && (strings.Contains(fields[0], "=") || baseExecName(fields[0]) == "env") {
+			fields = fields[1:]
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		_, isMut, isMem := ClassifyExternalGraphCLI(fields[0], fields)
+		if isMut {
+			anyMutate = true
+		}
+		if isMem {
+			anyMemWrite = true
+		}
+	}
+	return anyMutate, anyMemWrite
+}
+
+func HasShellRepoMutation(toolIn map[string]any) bool {
+	mut, _ := scanShellGraphSegments(toolIn)
+	return mut
+}
+
+func HasShellDurableMemoryWrite(toolIn map[string]any) bool {
+	_, mem := scanShellGraphSegments(toolIn)
+	return mem
 }
 
 func mapStrArg(m map[string]any, keys ...string) string {

@@ -16,7 +16,7 @@ description: >-
 
 ## 2. Cold-Start Project Onboarding (`[ONBOARDING AVAILABLE]`)
 - **Ask First:** When `[ONBOARDING AVAILABLE]` appears, ask the user whether to onboard initial rules; if declined, call `manage_memory(action="skip_onboarding")`.
-- **Resolve Conflicts Before Saving:** Inspect key repo files directly. If conflicting or rule-violating implementations coexist (or conflict with active `global` rules), ask the user which pattern takes priority instead of silently picking one.
+- **Resolve Conflicts Before Saving:** Inspect key repo files directly (using active code-graph MCP `read`/`explore` tools when native file reads are hook-gated). If conflicting or rule-violating implementations coexist (or conflict with active `global` rules), ask the user which pattern takes priority instead of silently picking one.
 - **Commit & Remediate:** Save user-confirmed priority rules via `commit_memory` (noting superseded legacy patterns in the rule text so agents never imitate them), then offer or proceed to refactor the violating files.
 
 ## 3. Manual Git Onboarding & Incremental Sync

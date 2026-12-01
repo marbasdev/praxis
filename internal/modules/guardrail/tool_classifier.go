@@ -99,6 +99,9 @@ func isReadOnlyShellBin(bin string, fields []string) bool {
 			return true
 		}
 		return sub == "remote" && (len(rest) == 0 || (len(rest) == 1 && (rest[0] == "-v" || rest[0] == "--verbose")) || (len(rest) == 2 && rest[0] == "get-url"))
+	case "gortex", "gortex.exe":
+		ro, _, _ := domain.ClassifyExternalGraphCLI(bin, fields)
+		return ro
 	}
 	return false
 }
@@ -145,11 +148,15 @@ func extractPlanFromEvent(ev NormalizedHookEvent) string {
 	if isGuardrailExemptTool(tName) {
 		return ""
 	}
-	if ev.IsMCP && !domain.IsFileEditTool(tName) {
+	extMemWrite := domain.IsExternalDurableMemoryWrite(tName, ev.ToolInput)
+	if ev.IsMCP && !domain.IsFileEditTool(tName) && !extMemWrite {
 		return ""
 	}
 	in := ev.ToolInput
 	if len(in) == 0 {
+		if extMemWrite {
+			return "Tool: " + tName
+		}
 		return ""
 	}
 	for _, ck := range []string{"command", "CommandLine"} {

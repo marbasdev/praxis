@@ -136,6 +136,7 @@ func checkDoctorBinary(version string) DoctorCheck {
 			if instData, ierr := os.ReadFile(mcpInstPath); ierr == nil && strings.TrimSpace(string(instData)) != strings.TrimSpace(tmcp.ServerInstructions) {
 				warnings = append(warnings, "host MCP cache out of date (reload IDE / MCP session)")
 			}
+			warnings = append(warnings, checkExternalGraphHookWarnings(homeDir)...)
 			if len(warnings) > 0 {
 				return DoctorCheck{
 					Category: "binary",
@@ -153,12 +154,78 @@ func checkDoctorBinary(version string) DoctorCheck {
 		}
 	}
 
+	cleanVer := strings.TrimPrefix(version, "v")
+	if homeDir != "" {
+		if extWarns := checkExternalGraphHookWarnings(homeDir); len(extWarns) > 0 {
+			return DoctorCheck{
+				Category: "binary",
+				Status:   "warn",
+				Title:    title,
+				Detail:   fmt.Sprintf("v%s (%s) — %s", cleanVer, exe, strings.Join(extWarns, "; ")),
+			}
+		}
+	}
 	return DoctorCheck{
 		Category: "binary",
 		Status:   "ok",
 		Title:    title,
-		Detail:   fmt.Sprintf("v%s (%s)", strings.TrimPrefix(version, "v"), exe),
+		Detail:   fmt.Sprintf("v%s (%s)", cleanVer, exe),
 	}
+}
+
+func hasSoftGortexHookMode(s string) bool {
+	for _, m := range []string{"nudge", "consult-unlock", "enrich"} {
+		if strings.Contains(s, "--mode="+m) || strings.Contains(s, "--mode "+m) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkExternalGraphHookWarnings(homeDir string) []string {
+	if homeDir == "" {
+		return nil
+	}
+	var out []string
+	gortexRules := filepath.Join(homeDir, ".gemini", "config", "plugins", "gortex", "rules", "AGENTS.md")
+	if info, err := os.Stat(gortexRules); err == nil && !info.IsDir() {
+		out = append(out, "gortex global rules file detected (run 'gortex install --yes --hooks --hook-mode=nudge --no-claude-md' to avoid Dual-SSOT prompt conflict)")
+	}
+	claudeMD := filepath.Join(homeDir, ".claude", "CLAUDE.md")
+	if rawMD, err := os.ReadFile(claudeMD); err == nil && strings.Contains(strings.ToLower(string(rawMD)), "store_memory") && strings.Contains(strings.ToLower(string(rawMD)), "gortex") {
+		out = append(out, "gortex rule block in ~/.claude/CLAUDE.md detected (recommended: 'gortex install --yes --hooks --hook-mode=nudge --no-claude-md')")
+	}
+	hooksPath := filepath.Join(homeDir, ".gemini", "config", "hooks.json")
+	if raw, err := os.ReadFile(hooksPath); err == nil {
+		var root map[string]any
+		if json.Unmarshal(raw, &root) == nil {
+			if gSpec, ok := root["gortex"].(map[string]any); ok {
+				if enabled, hasEnabled := gSpec["enabled"].(bool); !hasEnabled || enabled {
+					if preRaw, err := json.Marshal(gSpec["PreToolUse"]); err == nil {
+						s := strings.ToLower(string(preRaw))
+						if strings.Contains(s, "gortex") && strings.Contains(s, "hook") && !hasSoftGortexHookMode(s) {
+							out = append(out, "gortex Antigravity PreToolUse hook is in hard 'deny' mode (recommended: 'gortex install --yes --hooks --hook-mode=nudge --no-claude-md')")
+						}
+					}
+				}
+			}
+		}
+	}
+	claudeSettings := filepath.Join(homeDir, ".claude", "settings.json")
+	if raw, err := os.ReadFile(claudeSettings); err == nil {
+		var root map[string]any
+		if json.Unmarshal(raw, &root) == nil {
+			if hooksMap, ok := root["hooks"].(map[string]any); ok {
+				if preRaw, err := json.Marshal(hooksMap["PreToolUse"]); err == nil {
+					s := strings.ToLower(string(preRaw))
+					if strings.Contains(s, "gortex") && strings.Contains(s, "hook") && !hasSoftGortexHookMode(s) {
+						out = append(out, "gortex Claude PreToolUse hook is in hard 'deny' mode (recommended: 'gortex install --yes --hooks --hook-mode=nudge --no-claude-md')")
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func checkDoctorDaemon(dbPath, version string) DoctorCheck {

@@ -35,7 +35,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|REPL|mcp__.*__(edit|write|refactor|rename|go_rename|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|batch_edit|edit_symbol|rename_symbol|move_symbol|safe_delete_symbol|inline_symbol|apply_code_action|fix_all_in_file)$",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|REPL|mcp__.*__(edit|write|refactor|rename|go_rename|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|batch_edit|edit_symbol|rename_symbol|move_symbol|safe_delete_symbol|inline_symbol|apply_code_action|fix_all_in_file|remember|store_memory|edit_memory|rename_memory)$",
         "hooks": [
           {
             "type": "command",

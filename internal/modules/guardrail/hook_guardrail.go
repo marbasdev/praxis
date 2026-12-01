@@ -72,6 +72,21 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 	hookStart := time.Now()
 	toolName := ev.ToolName
 
+	if ev.Phase == domain.HookPhasePreTool && (domain.IsExternalDurableMemoryWrite(toolName, ev.ToolInput) || domain.HasShellDurableMemoryWrite(ev.ToolInput)) {
+		msg := "[PRAXIS SSOT] Store durable rules, invariants, and decisions in Praxis via commit_memory, manage_memory, or team_rules so guardrails enforce them across agents. (Session scratchpad 'note', 'risk_ack', and 'suppress_finding' remain allowed.)"
+		_, _ = s.RecordGuardrailLog(ctx, domain.GuardrailLogInput{
+			Scope:       scope,
+			Source:      ev.Mode,
+			ToolName:    toolName,
+			Verdict:     domain.GuardrailVerdictRuleViolation,
+			Blocked:     true,
+			PlanSnippet: plan,
+			Details:     msg,
+			ElapsedMs:   domain.ElapsedMsSince(hookStart),
+		})
+		return codec.FormatDenyPreTool(msg)
+	}
+
 	if gateReason, gateIDs := s.checkTurnPreMutateGate(ctx, ev, scope); gateReason != "" {
 		gateSnippet := plan
 		if gateSnippet == "" && len(stagedSections) > 0 {
@@ -141,6 +156,11 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 		return codec.FormatAskPreTool(strings.TrimSpace(sb.String()))
 	}
 	if blocked := s.recordVerifyOutcomeLog(ctx, scope, ev.Mode, toolName, candidateCount, logSnippet, blocking, verifyErr, domain.ElapsedMsSince(hookStart)); !blocked {
+		if ev.Phase == domain.HookPhasePreTool && repoDir != "" && domain.HasShellRepoMutation(ev.ToolInput) {
+			if ev.ClientCtx == nil || !ev.ClientCtx.RemoteManagedEdit {
+				s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
+			}
+		}
 		return codec.FormatAllowPreTool()
 	}
 	if verifyErr != nil {

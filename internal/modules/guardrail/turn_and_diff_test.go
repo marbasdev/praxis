@@ -1292,6 +1292,41 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 			t.Fatalf("expected read-only MCP tool to pass with 0 VerifyPlan calls, got code=%d out=%q plans=%d err=%v", code, out, len(eval.capturedPlans), err)
 		}
 
+		// External durable rule storage via remember(default/memory) must redirect to Praxis SSOT, while session 'note' stays allowed.
+		memDenyMCP, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "call_mcp_tool",
+				"args": map[string]any{"ServerName": "gortex", "ToolName": "remember", "Arguments": map[string]any{"operation": "memory", "arguments": map[string]any{"body": "rule"}}},
+			},
+		})
+		if out, _, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", memDenyMCP, repo); err != nil || !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "[PRAXIS SSOT]") {
+			t.Fatalf("expected external durable remember to deny with SSOT redirect, got out=%q err=%v", out, err)
+		}
+		noteAllowMCP, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "call_mcp_tool",
+				"args": map[string]any{"ServerName": "gortex", "ToolName": "remember", "Arguments": map[string]any{"operation": "note", "arguments": map[string]any{"body": "scratch"}}},
+			},
+		})
+		if out, _, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", noteAllowMCP, repo); err != nil || out != `{"decision":"allow"}` {
+			t.Fatalf("expected session scratchpad remember(note) to pass, got out=%q err=%v", out, err)
+		}
+		cliRead, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "gortex call search --arg operation=symbols --arg query=run"},
+			},
+		})
+		if out, _, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", cliRead, repo); err != nil || out != `{"decision":"allow"}` || len(eval.capturedPlans) != 0 {
+			t.Fatalf("expected read-only gortex CLI call to pass with 0 VerifyPlan calls, got out=%q plans=%d err=%v", out, len(eval.capturedPlans), err)
+		}
+
 		// Workspace-wide MCP refactor with symbol-only args must arm repo-watch and catch caller.go mutation on Stop while ignoring pre_dirty.go.
 		refMCP, _ := json.Marshal(map[string]any{
 			"conversationId": "conv-mcp",

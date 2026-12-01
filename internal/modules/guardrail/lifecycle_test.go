@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +13,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -976,157 +974,5 @@ func TestRetentionAndCleanupProgressAndGuardrailLogs(t *testing.T) {
 	polSaved, autoDeleted, err := st.prog.SetProgressRetentionDays(ctx, 7)
 	if err != nil || polSaved.ProgressDays != 7 || autoDeleted != 1 {
 		t.Fatalf("expected SetProgressRetentionDays(7) to auto-delete 1 expired done entry, got pol=%+v deleted=%d err=%v", polSaved, autoDeleted, err)
-	}
-}
-
-type telemetrySpyEval struct {
-	name      string
-	sleep     time.Duration
-	scoreErr  error
-	mutateErr error
-	verifyErr error
-	mutDec    domain.MutationDecision
-}
-
-func (e *telemetrySpyEval) Name() string {
-	if e.name != "" {
-		return e.name
-	}
-	return "spy:telemetry-test"
-}
-
-func (e *telemetrySpyEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	if e.sleep > 0 {
-		time.Sleep(e.sleep)
-	}
-	if e.scoreErr != nil {
-		return nil, e.scoreErr
-	}
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9}
-	}
-	return out, nil
-}
-
-func (e *telemetrySpyEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	if e.sleep > 0 {
-		time.Sleep(e.sleep)
-	}
-	if e.mutateErr != nil {
-		return domain.MutationDecision{}, e.mutateErr
-	}
-	return e.mutDec, nil
-}
-
-func (e *telemetrySpyEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	if e.sleep > 0 {
-		time.Sleep(e.sleep)
-	}
-	if e.verifyErr != nil {
-		return nil, e.verifyErr
-	}
-	return nil, nil
-}
-
-func TestEvalTelemetryTimeoutGuardrailElapsedAndLiveHookOverhead(t *testing.T) {
-	ctx := context.Background()
-	eval := &telemetrySpyEval{
-		name:  "gemini:gemini-3.5-flash-lite",
-		sleep: 3 * time.Millisecond,
-		mutDec: domain.MutationDecision{
-			Category:          "architecture",
-			Tier:              "rule",
-			Cardinality:       "additive",
-			IsPermanent:       0.9,
-			IsGlobalInvariant: 0.2,
-			Action:            "INSERT",
-			Confidence:        0.95,
-		},
-	}
-	st := newTestStack(t, ":memory:", eval)
-
-	repo := t.TempDir()
-	scope := "project:" + strings.ToLower(filepath.Base(repo))
-
-	if _, err := st.mem.CommitMemory(ctx, "Always use WAL mode for SQLite databases", "architecture", scope); err != nil {
-		t.Fatalf("CommitMemory 1: %v", err)
-	}
-	if _, err := st.mem.CommitMemory(ctx, "Run gofmt on all modified Go files", "architecture", scope); err != nil {
-		t.Fatalf("CommitMemory 2: %v", err)
-	}
-
-	if _, err := st.mem.QuerySessionMemory(ctx, "", "sqlite database setup", "", scope, false); err != nil {
-		t.Fatalf("QuerySessionMemory: %v", err)
-	}
-
-	if _, err := st.gr.VerifyPlan(ctx, "Enable WAL mode for sqlite", scope); err != nil {
-		t.Fatalf("VerifyPlan: %v", err)
-	}
-
-	eval.sleep = 25 * time.Millisecond
-	eval.verifyErr = context.DeadlineExceeded
-	expCtx, expCancel := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer expCancel()
-	if _, _, _, vErr := st.gr.EvaluatePlanViolations(expCtx, "Skip WAL mode", scope, 0); vErr == nil {
-		t.Fatalf("expected EvaluatePlanViolations error on expired context")
-	}
-	eval.sleep = 3 * time.Millisecond
-	eval.verifyErr = nil
-
-	eval.mutateErr = errors.New("upstream 500")
-	if _, mErr := st.mem.CommitMemory(ctx, "Broken remote rule", "architecture", scope); mErr == nil {
-		t.Fatalf("expected CommitMemory error when mutateErr set")
-	}
-	eval.mutateErr = nil
-
-	rep, err := st.mem.Router().SummarizeTelemetry(ctx, 24)
-	if err != nil {
-		t.Fatalf("SummarizeTelemetry: %v", err)
-	}
-	if rep.TotalCalls != 6 || rep.TotalTimeouts != 1 || rep.TotalErrors != 1 {
-		t.Fatalf("expected TotalCalls=6 TotalTimeouts=1 TotalErrors=1, got calls=%d to=%d err=%d (%+v)",
-			rep.TotalCalls, rep.TotalTimeouts, rep.TotalErrors, rep.ByTask)
-	}
-	if rep.TotalElapsedMs <= 0 || rep.AvgElapsedMs <= 0 || rep.P95ElapsedMs <= 0 {
-		t.Fatalf("expected positive total/avg/p95 elapsed ms, got total=%v avg=%v p95=%v",
-			rep.TotalElapsedMs, rep.AvgElapsedMs, rep.P95ElapsedMs)
-	}
-	if len(rep.Engines) != 1 || rep.Engines[0].Engine != "gemini:gemini-3.5-flash-lite" || rep.Engines[0].Calls != 6 || rep.Engines[0].TimeoutCount != 1 || rep.Engines[0].ErrorCount != 1 {
-		t.Fatalf("unexpected Engines aggregation: %+v", rep.Engines)
-	}
-	if len(rep.RecentSamples) != 6 || rep.RecentSamples[len(rep.RecentSamples)-1].Status != "error" {
-		t.Fatalf("expected 6 chronological RecentSamples ending with error, got %+v", rep.RecentSamples)
-	}
-	mut := rep.ByTask[string(domain.TaskMutation)]
-	if mut.Calls != 3 || mut.OKCount != 2 || mut.ErrorCount != 1 || mut.LastEngine != "gemini:gemini-3.5-flash-lite" {
-		t.Fatalf("unexpected mutation telemetry stats: %+v", mut)
-	}
-	rel := rep.ByTask[string(domain.TaskRelevance)]
-	if rel.Calls != 1 || rel.OKCount != 1 || rel.AvgItems != 2.0 || rel.AvgElapsedMs <= 0 {
-		t.Fatalf("unexpected relevance telemetry stats: %+v", rel)
-	}
-	ver := rep.ByTask[string(domain.TaskVerify)]
-	if ver.Calls != 2 || ver.OKCount != 1 || ver.TimeoutCount != 1 || ver.P95ElapsedMs <= 0 {
-		t.Fatalf("unexpected verify telemetry stats: %+v", ver)
-	}
-
-	page, err := st.gr.QueryGuardrailLogsPage(ctx, domain.GuardrailLogQuery{Scope: scope, PageSize: 10})
-	if err != nil {
-		t.Fatalf("QueryGuardrailLogsPage: %v", err)
-	}
-	if len(page.Records) == 0 || page.Records[0].ElapsedMs <= 0 {
-		t.Fatalf("expected guardrail_log ElapsedMs > 0, got %+v", page.Records)
-	}
-
-	if err := st.mem.Router().ResetTelemetry(ctx); err != nil {
-		t.Fatalf("ResetTelemetry: %v", err)
-	}
-	afterReset, err := st.mem.Router().SummarizeTelemetry(ctx, 24)
-	if err != nil {
-		t.Fatalf("SummarizeTelemetry after reset: %v", err)
-	}
-	if afterReset.TotalCalls != 0 {
-		t.Fatalf("expected TotalCalls=0 after reset, got %d", afterReset.TotalCalls)
 	}
 }

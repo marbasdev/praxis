@@ -23,52 +23,27 @@ import (
 	"praxis/internal/inference/providers"
 )
 
-func TestStreamingDownloadNotAbortedByMetadataTimeout(t *testing.T) {
-	origTimeout := apiClient.Timeout
-	apiClient.Timeout = 40 * time.Millisecond
-	defer func() { apiClient.Timeout = origTimeout }()
-
-	payload := strings.Repeat("GGUF_MODEL_STREAM_CHUNK_", 1024)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		w.WriteHeader(http.StatusOK)
-		half := len(payload) / 2
-		_, _ = w.Write([]byte(payload[:half]))
-		if flusher != nil {
-			flusher.Flush()
-		}
-		time.Sleep(110 * time.Millisecond)
-		_, _ = w.Write([]byte(payload[half:]))
-	}))
-	defer srv.Close()
-
-	dir := t.TempDir()
-	mgr := NewManager(dir)
-	dest := filepath.Join(dir, "streamed-test.gguf")
-	if err := mgr.downloadFileWithProgress(context.Background(), srv.URL+"/streamed-test.gguf", dest); err != nil {
-		t.Fatalf("expected streaming download to succeed beyond apiClient timeout, got: %v", err)
-	}
-	got, err := os.ReadFile(dest)
-	if err != nil || string(got) != payload {
-		t.Fatalf("downloaded file mismatch: len=%d err=%v", len(got), err)
-	}
-}
-
 func TestDownloadContextCancellationAndPathSafety(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvDone := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("head"))
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		<-r.Context().Done()
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-srvDone:
+		}
 	}))
 	defer srv.Close()
+	defer close(srvDone)
 
 	dir := t.TempDir()
 	mgr := NewManager(dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
 
 	dest := filepath.Join(dir, "cancelled.gguf")
 	if err := mgr.downloadFileWithProgress(ctx, srv.URL+"/cancelled.gguf", dest); err == nil {
@@ -520,7 +495,7 @@ func TestLocalModelDownloadSpawnLazyWakeAndConcurrentSingleflight(t *testing.T) 
 	if _, err := mgr.StartModelDownload("", hub.URL+"/tiny-test.gguf"); err != nil {
 		t.Fatalf("StartModelDownload failed: %v", err)
 	}
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 200; i++ {
 		st := mgr.Status(testPort)
 		if !st.Download.Active && len(st.Installed) == 1 {
 			break

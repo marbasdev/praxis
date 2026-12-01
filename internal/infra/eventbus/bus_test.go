@@ -86,9 +86,11 @@ func TestBusPublishSubscribeMergeAndClose(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				_, sub, unsub := b.SubscribeDomainChanges()
-				unsub()
-				for range sub {
+				select {
+				case <-sub:
+				default:
 				}
+				unsub()
 			}()
 		}
 

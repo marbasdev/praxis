@@ -204,7 +204,6 @@ func TestUnifiedDaemonAutoSpawnHotRestartAndStop(t *testing.T) {
 		t.Fatalf("expected daemon PID %d to stay alive after blocked CSRF attempts, got %+v (%v)", st1.PID, stCSRF, err)
 	}
 
-	time.Sleep(1100 * time.Millisecond)
 	restartCmd := exec.Command(binPath, "daemon", "restart")
 	restartCmd.Env = baseEnv
 	if out, err := restartCmd.CombinedOutput(); err != nil {
@@ -328,9 +327,7 @@ func TestDaemonLogPathAndStartBackgroundServerHandover(t *testing.T) {
 		t.Fatalf("ListenWithHandover takeover failed: %v", err)
 	}
 	_ = ln2.Close()
-
-	time.Sleep(20 * time.Millisecond)
-	_ = os.RemoveAll(tmp)
+	_ = close1()
 }
 
 func freeTwoDistinctLoopbackPorts(t *testing.T) (int, int) {

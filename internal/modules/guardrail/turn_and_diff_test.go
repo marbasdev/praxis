@@ -264,21 +264,13 @@ type contextAwareVerifyEval struct {
 	ruleBatchSize int
 	capturedPlans []string
 	violateSubstr string
-	delayPerCall  time.Duration
 }
 
 func (c *contextAwareVerifyEval) InputTokenLimit(_ context.Context) int { return c.ctxLimit }
 func (c *contextAwareVerifyEval) RuleBatchSize() int                    { return c.ruleBatchSize }
 
-func (c *contextAwareVerifyEval) VerifyPlan(ctx context.Context, plan string, rules []domain.Fact) ([]domain.PlanViolation, error) {
+func (c *contextAwareVerifyEval) VerifyPlan(_ context.Context, plan string, rules []domain.Fact) ([]domain.PlanViolation, error) {
 	c.capturedPlans = append(c.capturedPlans, plan)
-	if c.delayPerCall > 0 {
-		select {
-		case <-time.After(c.delayPerCall):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
 	if c.violateSubstr != "" && strings.Contains(plan, c.violateSubstr) && len(rules) > 0 {
 		return []domain.PlanViolation{{Fact: rules[0], Probability: 0.95, Confidence: 0.93}}, nil
 	}

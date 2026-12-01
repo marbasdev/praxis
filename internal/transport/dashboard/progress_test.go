@@ -41,6 +41,7 @@ func TestFourTabProgressDistributionAndScopeStatsUI(t *testing.T) {
 
 	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
+	defer deps.Memory.Bus().Close()
 
 	rootResp, err := http.Get(ts.URL + "/?lang=ko")
 	if err != nil || rootResp.StatusCode != http.StatusOK {
@@ -506,6 +507,7 @@ func TestUnifiedProgressBoardAndLiveSSE(t *testing.T) {
 
 	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
+	defer deps.Memory.Bus().Close()
 
 	evilReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
 	evilReq.Header.Set("Origin", "https://evil.example.com")

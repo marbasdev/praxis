@@ -3,44 +3,11 @@ package progress
 import (
 	"context"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"praxis/internal/domain"
 )
-
-func formatMemoryIDsStr(ids []int64) string {
-	seen := make(map[int64]bool, len(ids))
-	var clean []int64
-	for _, id := range ids {
-		if id > 0 && !seen[id] {
-			seen[id] = true
-			clean = append(clean, id)
-		}
-	}
-	sort.Slice(clean, func(i, j int) bool { return clean[i] < clean[j] })
-	parts := make([]string, len(clean))
-	for i, id := range clean {
-		parts[i] = strconv.FormatInt(id, 10)
-	}
-	return strings.Join(parts, " ")
-}
-
-func ParseMemoryIDsStr(raw string) []int64 {
-	seen := make(map[int64]bool)
-	var out []int64
-	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ' ' || r == ',' || r == '#' || r == ';' || r == '\t'
-	}) {
-		if id, err := strconv.ParseInt(strings.TrimSpace(tok), 10, 64); err == nil && id > 0 && !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	return out
-}
 
 func splitDetailLines(details, summary string) []string {
 	var lines []string
@@ -142,7 +109,7 @@ func (s *Service) RecordProgress(ctx context.Context, in domain.ProgressInput) (
 	if sid == "" && src != "git_sync" && src != "memory_sync" {
 		sid = s.mem.ResolveEffectiveSessionID(ctx, sc, "")
 	}
-	memStr := formatMemoryIDsStr(in.MemoryIDs)
+	memStr := domain.FormatInt64IDList(in.MemoryIDs)
 	acc := strings.TrimSpace(in.Account)
 	if domain.IsServerMode(ctx) || acc == "" {
 		if s.mem != nil {
@@ -180,7 +147,7 @@ func (s *Service) GetProgressByID(ctx context.Context, id int64) (domain.Progres
 	}
 	r.ProjectName = domain.ProjectShortName(r.Scope)
 	r.Track = domain.EffectiveProgressTrack(r.Track, r.Category, r.SubCategory)
-	r.MemoryIDs = ParseMemoryIDsStr(memStr)
+	r.MemoryIDs = domain.ParseInt64IDList(memStr)
 	r.Kind = domain.ProgressWorkKind(r.Source, r.CommitSHA, r.MemoryIDs)
 	r.DetailsLines = splitDetailLines(r.Details, r.Summary)
 	extractProgressDateTime(&r)
@@ -255,9 +222,9 @@ func (s *Service) UpdateProgress(ctx context.Context, id int64, in domain.Progre
 	if reason := domain.CheckSecurityGuard(track + "\n" + summary + "\n" + details + "\n" + nextStep); reason != "" {
 		return fmt.Errorf("security guard: %s", reason)
 	}
-	memStr := formatMemoryIDsStr(cur.MemoryIDs)
+	memStr := domain.FormatInt64IDList(cur.MemoryIDs)
 	if in.MemoryIDs != nil {
-		memStr = formatMemoryIDsStr(in.MemoryIDs)
+		memStr = domain.FormatInt64IDList(in.MemoryIDs)
 	}
 	sha := cur.CommitSHA
 	if strings.TrimSpace(in.CommitSHA) != "" {

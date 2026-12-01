@@ -269,3 +269,30 @@ func fmtLatencyMs(ms float64) string {
 	}
 	return fmt.Sprintf("%.2fs", ms/1000.0)
 }
+
+func formatPageRangeInfo(lang string, page, pageSize, filtered, total int, isFiltered bool, koEmptyNoun, enEmptyNoun, enMatchNoun string) string {
+	if filtered == 0 {
+		if lang == "ko" {
+			if isFiltered && total > 0 {
+				return fmt.Sprintf("조건에 맞는 %s 0건 (전체 %d건)", koEmptyNoun, total)
+			}
+			return koEmptyNoun + " 0건"
+		}
+		if isFiltered && total > 0 {
+			return fmt.Sprintf("0 matching %s (filtered from %d)", enMatchNoun, total)
+		}
+		return "0 " + enEmptyNoun
+	}
+	start := (page-1)*pageSize + 1
+	end := min(filtered, page*pageSize)
+	if lang == "ko" {
+		if isFiltered && filtered != total {
+			return fmt.Sprintf("필터 결과 %d건 중 %d–%d 표시 (전체 %d건)", filtered, start, end, total)
+		}
+		return fmt.Sprintf("총 %d건 중 %d–%d 표시", filtered, start, end)
+	}
+	if isFiltered && filtered != total {
+		return fmt.Sprintf("Showing %d–%d of %d (filtered from %d)", start, end, filtered, total)
+	}
+	return fmt.Sprintf("Showing %d–%d of %d", start, end, filtered)
+}

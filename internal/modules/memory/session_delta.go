@@ -29,7 +29,7 @@ func (s *Service) filterTurnUncheckedCandidates(sessionID, scope, category, task
 	if entry == nil || entry.taskSig != taskSig {
 		return candidates
 	}
-	s.touchRelCacheLocked(key, time.Now())
+	touchBoundedMapLocked(s.relCache, &s.relTouch, key, time.Now())
 	var pending []domain.Fact
 	for _, f := range candidates {
 		if prevContent, ok := entry.checked[f.ID]; !ok || prevContent != f.Content {
@@ -61,7 +61,7 @@ func (s *Service) recordTurnCheckedCandidates(sessionID, scope, category, taskSi
 	for _, f := range evaluated {
 		entry.checked[f.ID] = f.Content
 	}
-	s.touchRelCacheLocked(key, now)
+	touchBoundedMapLocked(s.relCache, &s.relTouch, key, now)
 }
 
 func (s *Service) snapshotSessionSeen(ctx context.Context, sessionID string, refresh bool) map[int64]bool {
@@ -97,7 +97,7 @@ func (s *Service) snapshotSessionSeen(ctx context.Context, sessionID string, ref
 			rows.Close()
 		}
 	}
-	s.touchSentLocked(sessionID, now)
+	touchBoundedMapLocked(s.sent, &s.sentTouch, sessionID, now)
 	cp := make(map[int64]bool, len(s.sent[sessionID]))
 	for k, v := range s.sent[sessionID] {
 		if v {
@@ -134,7 +134,7 @@ func (s *Service) recordSessionItems(ctx context.Context, sessionID string, matc
 		sb.WriteString(formatFactLine(m.fact, m.suffix, true))
 		deliveredCount++
 	}
-	s.touchSentLocked(sessionID, now)
+	touchBoundedMapLocked(s.sent, &s.sentTouch, sessionID, now)
 	s.mu.Unlock()
 
 	for _, mid := range newlySent {

@@ -170,7 +170,7 @@ func (s *Service) clearSessionDelivered(ctx context.Context, sessionID string) {
 	now := time.Now()
 	s.mu.Lock()
 	s.sent[sessionID] = make(map[int64]bool)
-	s.touchSentLocked(sessionID, now)
+	touchBoundedMapLocked(s.sent, &s.sentTouch, sessionID, now)
 	s.mu.Unlock()
 	if s.db != nil {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM session_sent WHERE session_id = ?`, sessionID)

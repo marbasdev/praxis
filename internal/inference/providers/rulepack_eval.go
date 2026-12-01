@@ -69,12 +69,12 @@ Convert the Candidate Rule below into ONE clean, self-contained single-line Team
 		subCat = domain.NormalizeSubCategory(sourceSub)
 	}
 
-	title := sanitizeSingleLineRuleField(parsed.Title)
+	title := domain.CollapseSingleLine(parsed.Title)
 	title = strings.ReplaceAll(title, "`[invariant]`", "")
 	title = strings.ReplaceAll(title, "`[rule]`", "")
 	title = strings.TrimSpace(title)
 	if title == "" {
-		title = sanitizeSingleLineRuleField(raw)
+		title = domain.CollapseSingleLine(raw)
 	}
 
 	ruleKey := domain.ComputeRuleKey(category, title)
@@ -171,7 +171,7 @@ Active Team Rules:
 		trRule := teamRules[it.TeamRuleIndex-1]
 
 		kind := strings.ToLower(strings.TrimSpace(it.Kind))
-		trimmed := sanitizeSingleLineRuleField(it.TrimmedContent)
+		trimmed := domain.CollapseSingleLine(it.TrimmedContent)
 		switch kind {
 		case "duplicate":
 			trimmed = ""
@@ -195,7 +195,7 @@ Active Team Rules:
 			TeamRuleTitle:  trRule.Title,
 			Kind:           kind,
 			TrimmedContent: trimmed,
-			Reason:         sanitizeSingleLineRuleField(it.Reason),
+			Reason:         domain.CollapseSingleLine(it.Reason),
 		})
 	}
 	return out, nil
@@ -211,7 +211,7 @@ func (e *schemaEvaluator) shortenTrimmedRule(ctx context.Context, text string) s
 		TrimmedContent string `json:"trimmed_content"`
 	}
 	if _, err := e.tr.CallJSON(ctx, prompt, schema, &retry); err == nil {
-		if s := sanitizeSingleLineRuleField(retry.TrimmedContent); s != "" && len([]rune(s)) <= maxTrimmedRuleRunes {
+		if s := domain.CollapseSingleLine(retry.TrimmedContent); s != "" && len([]rune(s)) <= maxTrimmedRuleRunes {
 			return s
 		}
 	}
@@ -220,10 +220,6 @@ func (e *schemaEvaluator) shortenTrimmedRule(ctx context.Context, text string) s
 		return strings.TrimSpace(string(runes[:maxTrimmedRuleRunes]))
 	}
 	return text
-}
-
-func sanitizeSingleLineRuleField(s string) string {
-	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 }
 
 func (e *schemaEvaluator) SuggestGuardrailRefinements(ctx context.Context, scope string, items []domain.GuardrailRuleFriction) ([]domain.GuardrailRuleRefinement, error) {
@@ -255,7 +251,7 @@ Rules & Blocked Snippets:
 		}
 		fmt.Fprintf(&sb, "- [#%d] (%s · %s · blocked %dx) %s\n", it.Rule.ID, it.Rule.Scope, cat, it.HitCount, it.Rule.Content)
 		for sIdx, snip := range it.Snippets {
-			fmt.Fprintf(&sb, "  snippet %d: %s\n", sIdx+1, sanitizeSingleLineRuleField(snip))
+			fmt.Fprintf(&sb, "  snippet %d: %s\n", sIdx+1, domain.CollapseSingleLine(snip))
 		}
 	}
 
@@ -290,8 +286,8 @@ Rules & Blocked Snippets:
 		if !ok {
 			continue
 		}
-		refined := sanitizeSingleLineRuleField(it.RefinedContent)
-		orig := sanitizeSingleLineRuleField(src.Rule.Content)
+		refined := domain.CollapseSingleLine(it.RefinedContent)
+		orig := domain.CollapseSingleLine(src.Rule.Content)
 		if refined == "" || refined == orig {
 			continue
 		}
@@ -308,7 +304,7 @@ Rules & Blocked Snippets:
 			HitCount:        src.HitCount,
 			OriginalContent: src.Rule.Content,
 			RefinedContent:  refined,
-			Reason:          sanitizeSingleLineRuleField(it.Reason),
+			Reason:          domain.CollapseSingleLine(it.Reason),
 			SampleSnippets:  src.Snippets,
 		})
 	}

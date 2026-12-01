@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,41 +21,6 @@ func redactGuardrailText(raw string, maxRunes int) string {
 		s = string(runes[:maxRunes])
 	}
 	return s
-}
-
-func formatGuardrailIDs(ids []int64) string {
-	if len(ids) == 0 {
-		return ""
-	}
-	seen := make(map[int64]bool, len(ids))
-	var uniq []int64
-	for _, id := range ids {
-		if id > 0 && !seen[id] {
-			seen[id] = true
-			uniq = append(uniq, id)
-		}
-	}
-	sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
-	parts := make([]string, len(uniq))
-	for i, id := range uniq {
-		parts[i] = strconv.FormatInt(id, 10)
-	}
-	return strings.Join(parts, " ")
-}
-
-func parseGuardrailIDs(raw string) []int64 {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	var out []int64
-	seen := map[int64]bool{}
-	for _, p := range strings.FieldsFunc(raw, func(r rune) bool { return r == ' ' || r == ',' }) {
-		if id, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64); err == nil && id > 0 && !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 func formatViolationDetails(violations []domain.PlanViolation) ([]int64, string) {
@@ -107,7 +71,7 @@ func (s *Service) RecordGuardrailLog(ctx context.Context, inp domain.GuardrailLo
 		blockedInt = 1
 	}
 	ruleCnt := max(0, inp.RuleCount)
-	idStr := formatGuardrailIDs(inp.ViolatedIDs)
+	idStr := domain.FormatInt64IDList(inp.ViolatedIDs)
 	planStr := redactGuardrailText(inp.PlanSnippet, 1500)
 	detailStr := redactGuardrailText(inp.Details, 2500)
 	elapsedMs := inp.ElapsedMs
@@ -275,7 +239,7 @@ func (s *Service) QueryGuardrailLogsPage(ctx context.Context, q domain.Guardrail
 		}
 		r.Blocked = blk != 0
 		r.IsPrivate = privInt != 0
-		r.ViolatedIDs = parseGuardrailIDs(rawIDs)
+		r.ViolatedIDs = domain.ParseInt64IDList(rawIDs)
 		out.Records = append(out.Records, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -322,7 +286,7 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 			return nil, "none", err
 		}
 		snip := strings.TrimSpace(domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), 320))
-		for _, rid := range parseGuardrailIDs(rawIDs) {
+		for _, rid := range domain.ParseInt64IDList(rawIDs) {
 			a := aggByID[rid]
 			if a == nil {
 				a = &frictionAgg{

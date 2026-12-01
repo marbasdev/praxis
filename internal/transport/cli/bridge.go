@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -181,24 +180,8 @@ func remainingHookBudgets(procStart time.Time, total time.Duration) (serverBudge
 	return remaining - margin, remaining - margin/2, true
 }
 
-func parseLocalRootPath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	u, err := url.Parse(s)
-	p := s
-	if err == nil && (u.Scheme == "file" || u.Scheme == "") && u.Path != "" {
-		p = u.Path
-	}
-	if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && p[2] == ':' {
-		p = p[1:]
-	}
-	return strings.TrimRight(p, "/\\")
-}
-
 func resolveClientScopeAndRoot(ctx context.Context, rawPath string) (string, string) {
-	p := parseLocalRootPath(rawPath)
+	_, p := domain.ParseRootURI(rawPath)
 	if p == "" {
 		return "", ""
 	}
@@ -217,7 +200,7 @@ func resolveClientScopeAndRoot(ctx context.Context, rawPath string) (string, str
 func buildClientScopeHints(ctx context.Context, cwd string, roots []string) map[string]string {
 	hints := make(map[string]string)
 	add := func(raw string) {
-		localPath := parseLocalRootPath(raw)
+		_, localPath := domain.ParseRootURI(raw)
 		if localPath == "" {
 			return
 		}
@@ -245,7 +228,7 @@ func buildClientScopeHints(ctx context.Context, cwd string, roots []string) map[
 
 func resolveRemoteForCandidates(dataDir string, paths ...string) (domain.RemoteTargetConfig, bool) {
 	for _, raw := range paths {
-		p := parseLocalRootPath(raw)
+		_, p := domain.ParseRootURI(raw)
 		if p == "" {
 			continue
 		}
@@ -666,7 +649,7 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 		} else {
 			var refRoots []string
 			for _, wp := range peek.WorkspacePaths {
-				if p := parseLocalRootPath(wp); p != "" {
+				if _, p := domain.ParseRootURI(wp); p != "" {
 					refRoots = append(refRoots, filepath.Clean(p))
 				}
 			}

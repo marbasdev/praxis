@@ -435,7 +435,7 @@ func (s *Service) GetProgressOverviewWithQuery(ctx context.Context, q domain.Pro
 		}
 		r.ProjectName = domain.ProjectShortName(r.Scope)
 		r.Track = domain.EffectiveProgressTrack(r.Track, r.Category, r.SubCategory)
-		r.MemoryIDs = ParseMemoryIDsStr(memStr)
+		r.MemoryIDs = domain.ParseInt64IDList(memStr)
 		r.Kind = domain.ProgressWorkKind(r.Source, r.CommitSHA, r.MemoryIDs)
 		r.DetailsLines = splitDetailLines(r.Details, r.Summary)
 		extractProgressDateTime(&r)

@@ -147,7 +147,7 @@ func (s *Service) RecordMemoryMutationProgress(ctx context.Context, rawScope, ca
 		ORDER BY id DESC LIMIT 1
 	`, sc, cat, sub, accFilter, accFilter).Scan(&recentID, &recentMems)
 	if err == nil && recentID > 0 {
-		mergedMems := ParseMemoryIDsStr(recentMems)
+		mergedMems := domain.ParseInt64IDList(recentMems)
 		hasNew := false
 		for _, id := range mergedMems {
 			if id == newID {
@@ -181,7 +181,7 @@ func (s *Service) RecordMemoryMutationProgress(ctx context.Context, rawScope, ca
 			    memory_ids = ?,
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE id = ?
-		`, track, sid, combinedSum, baseDetails, formatMemoryIDsStr(mergedMems), recentID)
+		`, track, sid, combinedSum, baseDetails, domain.FormatInt64IDList(mergedMems), recentID)
 		s.notifyProgressChange()
 		return
 	}
@@ -219,7 +219,7 @@ func (s *Service) unlinkedActiveMemories(ctx context.Context, scope string) ([]d
 		for rows.Next() {
 			var raw string
 			if rows.Scan(&raw) == nil {
-				for _, id := range ParseMemoryIDsStr(raw) {
+				for _, id := range domain.ParseInt64IDList(raw) {
 					linked[id] = true
 				}
 			}
@@ -372,7 +372,7 @@ func (s *Service) upgradeLegacyMemorySyncRows(ctx context.Context, scope string)
 		var r legacyRow
 		var raw string
 		if rows.Scan(&r.id, &r.sc, &r.cat, &r.sub, &r.source, &raw) == nil {
-			r.memIDs = ParseMemoryIDsStr(raw)
+			r.memIDs = domain.ParseInt64IDList(raw)
 			if len(r.memIDs) > 0 {
 				targets = append(targets, r)
 			}

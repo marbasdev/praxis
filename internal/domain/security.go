@@ -64,7 +64,7 @@ func RedactSecretsWith(raw string, extraSecrets ...string) string {
 	return s
 }
 
-func collapseSingleLine(s string) string {
+func CollapseSingleLine(s string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 }
 
@@ -123,7 +123,7 @@ func SummarizeHTTPFailure(status int, rawBody []byte, extraSecrets ...string) st
 			}
 		}
 		if msg != "" {
-			clean := RedactSecretsWith(collapseSingleLine(msg), extraSecrets...)
+			clean := RedactSecretsWith(CollapseSingleLine(msg), extraSecrets...)
 			return TruncateUTF8Bytes(clean, 360)
 		}
 	}
@@ -131,7 +131,7 @@ func SummarizeHTTPFailure(status int, rawBody []byte, extraSecrets ...string) st
 	if looksLikeHTMLPayload(trimmed) {
 		title := ""
 		if m := htmlTitleRe.FindStringSubmatch(trimmed); len(m) >= 2 {
-			title = collapseSingleLine(html.UnescapeString(htmlTagRe.ReplaceAllString(m[1], " ")))
+			title = CollapseSingleLine(html.UnescapeString(htmlTagRe.ReplaceAllString(m[1], " ")))
 		}
 		title = RedactSecretsWith(title, extraSecrets...)
 		if status == http.StatusRequestEntityTooLarge {
@@ -149,6 +149,6 @@ func SummarizeHTTPFailure(status int, rawBody []byte, extraSecrets ...string) st
 		return "upstream returned HTML error page"
 	}
 
-	clean := RedactSecretsWith(collapseSingleLine(trimmed), extraSecrets...)
+	clean := RedactSecretsWith(CollapseSingleLine(trimmed), extraSecrets...)
 	return TruncateUTF8Bytes(clean, 360)
 }

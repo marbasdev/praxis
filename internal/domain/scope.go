@@ -2,15 +2,119 @@ package domain
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"os/user"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
+
+type ChangeEvent struct {
+	Seq    uint64
+	Domain string
+}
+
+func MergeEventDomains(a, b string) string {
+	da := strings.TrimSpace(a)
+	db := strings.TrimSpace(b)
+	if da == "" || da == "live" {
+		return db
+	}
+	if db == "" || db == "live" || da == db {
+		return da
+	}
+	return "all"
+}
+
+func FirstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func Clamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func FormatInt64IDList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := make(map[int64]bool, len(ids))
+	var uniq []int64
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
+		}
+	}
+	sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
+	parts := make([]string, len(uniq))
+	for i, id := range uniq {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, " ")
+}
+
+func ParseInt64IDList(raw string) []int64 {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[int64]bool)
+	var out []int64
+	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '#' || r == ';' || r == '\t'
+	}) {
+		if id, err := strconv.ParseInt(strings.TrimSpace(tok), 10, 64); err == nil && id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (len(p) == 2 || p[2] == '/' || p[2] == '\\')
+}
+
+func ParseRootURI(rawURI string) (scope, cleanPath string) {
+	s := strings.TrimSpace(rawURI)
+	if s == "" {
+		return "", ""
+	}
+	u, err := url.Parse(s)
+	p := s
+	if err == nil && (u.Scheme == "file" || u.Scheme == "") && u.Path != "" {
+		p = u.Path
+	}
+	if len(p) >= 3 && p[0] == '/' && hasWindowsDrivePrefix(p[1:]) {
+		p = p[1:]
+	}
+	cleanPath = strings.TrimRight(p, "/\\")
+	normPath := strings.ReplaceAll(cleanPath, "\\", "/")
+	if len(normPath) == 2 && hasWindowsDrivePrefix(normPath) {
+		return "", ""
+	}
+	base := strings.ToLower(strings.TrimSpace(path.Base(normPath)))
+	if base == "" || base == "." || base == "/" {
+		return "", ""
+	}
+	return "project:" + base, cleanPath
+}
 
 const DefaultPresetCategoriesJSON = `{"architecture":["engine","build","api","schema","workflow"],"convention":["style","naming","workflow"],"database":["schema","query","migration"],"diet":["allergy","food"],"preference":["documentation","communication","ui"],"security":["auth","oauth2","guard"],"testing":["unit","e2e"]}`
 

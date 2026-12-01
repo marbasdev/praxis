@@ -17,10 +17,6 @@ const (
 	bundleMergeChunkSize   = 20
 )
 
-func normalizeBundleDedupKey(content string) string {
-	return strings.Join(strings.Fields(strings.ToLower(content)), " ")
-}
-
 func (s *Service) ExportBundle(ctx context.Context, q domain.RecordQuery, ids []int64) (domain.MemoryBundle, error) {
 	out := domain.MemoryBundle{
 		Format:     domain.MemoryBundleFormat,
@@ -184,10 +180,10 @@ func (s *Service) ImportBundle(ctx context.Context, bundle domain.MemoryBundle, 
 		activeByScope[sc] = existing
 		seen := make(map[string]bool, len(existing))
 		for _, f := range existing {
-			seen[normalizeBundleDedupKey(f.Content)] = true
+			seen[domain.CollapseSingleLine(strings.ToLower(f.Content))] = true
 		}
 		for _, it := range byScope[sc] {
-			key := normalizeBundleDedupKey(it.content)
+			key := domain.CollapseSingleLine(strings.ToLower(it.content))
 			if seen[key] {
 				res.Items[it.index].Action = "skip_exact"
 				res.Items[it.index].Reason = "exact match already exists"

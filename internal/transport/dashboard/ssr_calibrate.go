@@ -60,33 +60,6 @@ func parseGuardrailQuery(q url.Values) domain.GuardrailLogQuery {
 	}
 }
 
-func formatGuardrailPageInfo(lang string, p domain.GuardrailLogPage, isFiltered bool) string {
-	if p.FilteredCount == 0 {
-		if lang == "ko" {
-			if isFiltered && p.TotalCount > 0 {
-				return fmt.Sprintf("조건 일치 기록 0건 (스코프 전체 %d건)", p.TotalCount)
-			}
-			return "검증 기록 0건"
-		}
-		if isFiltered && p.TotalCount > 0 {
-			return fmt.Sprintf("0 matching logs (out of %d)", p.TotalCount)
-		}
-		return "0 verification logs"
-	}
-	start := (p.Page-1)*p.PageSize + 1
-	end := min(p.FilteredCount, p.Page*p.PageSize)
-	if lang == "ko" {
-		if isFiltered && p.FilteredCount != p.TotalCount {
-			return fmt.Sprintf("필터 결과 %d건 중 %d–%d 표시 (전체 %d건)", p.FilteredCount, start, end, p.TotalCount)
-		}
-		return fmt.Sprintf("총 %d건 중 %d–%d 표시", p.FilteredCount, start, end)
-	}
-	if isFiltered && p.FilteredCount != p.TotalCount {
-		return fmt.Sprintf("Showing %d–%d of %d (out of %d)", start, end, p.FilteredCount, p.TotalCount)
-	}
-	return fmt.Sprintf("Showing %d–%d of %d", start, end, p.FilteredCount)
-}
-
 func resolveKnownScopes(ctx context.Context, d Deps, extra ...string) []string {
 	facets, _ := d.Memory.GetDashboardFacets(ctx)
 	scopes := facets.Scopes
@@ -131,7 +104,7 @@ func buildGuardrailLogsView(ctx context.Context, d Deps, lang string, q url.Valu
 		Retention:  d.Guardrail.GetRetentionPolicy(ctx),
 		PageNums:   buildPageNums(pageRes.Page, pageRes.TotalPages),
 		PageSizes:  []int{10, 20, 50},
-		PageInfo:   formatGuardrailPageInfo(lang, pageRes, isFiltered),
+		PageInfo:   formatPageRangeInfo(lang, pageRes.Page, pageRes.PageSize, pageRes.FilteredCount, pageRes.TotalCount, isFiltered, "검증 기록", "verification logs", "logs"),
 		IsFiltered: isFiltered,
 	}, nil
 }

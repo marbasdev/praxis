@@ -77,7 +77,7 @@ func (s *Service) CleanupProgressHistory(ctx context.Context, rawScope string, o
 		var sc, memRaw, sha string
 		if rows.Scan(&sc, &memRaw, &sha) == nil {
 			candidateCount++
-			for _, id := range ParseMemoryIDsStr(memRaw) {
+			for _, id := range domain.ParseInt64IDList(memRaw) {
 				if id > maxMemByScope[sc] {
 					maxMemByScope[sc] = id
 				}

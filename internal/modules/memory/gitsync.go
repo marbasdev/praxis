@@ -102,11 +102,11 @@ func (s *Service) shouldNotifySync(sessionID, scope, head string, refresh bool) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !refresh && s.syncSeen[key] == head {
-		s.touchSyncSeenLocked(key, now)
+		touchBoundedMapLocked(s.syncSeen, &s.syncTouch, key, now)
 		return false
 	}
 	s.syncSeen[key] = head
-	s.touchSyncSeenLocked(key, now)
+	touchBoundedMapLocked(s.syncSeen, &s.syncTouch, key, now)
 	return true
 }
 

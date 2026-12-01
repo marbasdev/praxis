@@ -132,18 +132,6 @@ func touchBoundedMapLocked[V any](entries map[string]V, touches *map[string]time
 	}
 }
 
-func (s *Service) touchSentLocked(sessionID string, now time.Time) {
-	touchBoundedMapLocked(s.sent, &s.sentTouch, sessionID, now)
-}
-
-func (s *Service) touchSyncSeenLocked(key string, now time.Time) {
-	touchBoundedMapLocked(s.syncSeen, &s.syncTouch, key, now)
-}
-
-func (s *Service) touchRelCacheLocked(key string, now time.Time) {
-	touchBoundedMapLocked(s.relCache, &s.relTouch, key, now)
-}
-
 func (s *Service) maybeSweepTransientTables(ctx context.Context) {
 	if s == nil || s.db == nil {
 		return

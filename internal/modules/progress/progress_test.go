@@ -90,7 +90,7 @@ func TestProgressCRUDAndHelpers(t *testing.T) {
 		t.Fatalf("expected error deleting non-existent progress entry")
 	}
 
-	if ids := ParseMemoryIDsStr("#12, 4; #12\t9"); len(ids) != 3 || ids[0] != 12 || ids[2] != 9 {
+	if ids := domain.ParseInt64IDList("#12, 4; #12\t9"); len(ids) != 3 || ids[0] != 12 || ids[2] != 9 {
 		t.Fatalf("unexpected ParseMemoryIDsStr: %v", ids)
 	}
 	if _, ok := ParseProgressTimestamp("2026-11-16 01:02:03"); !ok {

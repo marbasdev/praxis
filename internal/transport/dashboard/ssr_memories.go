@@ -3,7 +3,6 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -36,33 +35,6 @@ func buildPageNums(cur, total int) []string {
 	}
 	out = append(out, strconv.Itoa(total))
 	return out
-}
-
-func formatPageInfo(lang string, page domain.RecordPage, isFiltered bool) string {
-	if page.FilteredRecords == 0 {
-		if lang == "ko" {
-			if isFiltered {
-				return fmt.Sprintf("조건에 맞는 기억 0건 (전체 %d건)", page.TotalRecords)
-			}
-			return "기억 0건"
-		}
-		if isFiltered {
-			return fmt.Sprintf("0 matching memories (filtered from %d)", page.TotalRecords)
-		}
-		return "0 memories"
-	}
-	start := (page.Page-1)*page.PageSize + 1
-	end := min(page.FilteredRecords, page.Page*page.PageSize)
-	if lang == "ko" {
-		if isFiltered {
-			return fmt.Sprintf("검색 결과 %d건 중 %d–%d 표시 (전체 %d건)", page.FilteredRecords, start, end, page.TotalRecords)
-		}
-		return fmt.Sprintf("총 %d건 중 %d–%d 표시", page.TotalRecords, start, end)
-	}
-	if isFiltered {
-		return fmt.Sprintf("Showing %d–%d of %d (filtered from %d)", start, end, page.FilteredRecords, page.TotalRecords)
-	}
-	return fmt.Sprintf("Showing %d–%d of %d", start, end, page.TotalRecords)
 }
 
 func mergeCategoriesAndSubs(presetJSON string, facets domain.DashboardFacets) ([]string, map[string][]string) {
@@ -193,7 +165,7 @@ func buildMemoriesView(ctx context.Context, d Deps, lang string, q url.Values, o
 		PageActiveIDs:    activeIDs,
 		PageNums:         buildPageNums(pageRes.Page, pageRes.TotalPages),
 		PageSizes:        []int{10, 20, 50, 100},
-		PageInfo:         formatPageInfo(lang, pageRes, isFiltered),
+		PageInfo:         formatPageRangeInfo(lang, pageRes.Page, pageRes.PageSize, pageRes.FilteredRecords, pageRes.TotalRecords, isFiltered, "기억", "memories", "memories"),
 		HighlightTerms:   extractHighlightTerms(rq.Search),
 	}, nil
 }

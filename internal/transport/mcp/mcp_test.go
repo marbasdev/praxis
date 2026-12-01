@@ -139,22 +139,22 @@ func TestMCPArgAndScopeHelpers(t *testing.T) {
 		t.Fatalf("combineCategory slash = %q", got)
 	}
 
-	if sc, p := parseRootURI("file:///Users/dev/DemoRepo/"); sc != "project:demorepo" || p != "/Users/dev/DemoRepo" {
-		t.Fatalf("parseRootURI mismatch: sc=%q p=%q", sc, p)
+	if sc, p := domain.ParseRootURI("file:///Users/dev/DemoRepo/"); sc != "project:demorepo" || p != "/Users/dev/DemoRepo" {
+		t.Fatalf("ParseRootURI mismatch: sc=%q p=%q", sc, p)
 	}
-	if sc, p := parseRootURI("file:///C:/Users/dev/DemoRepo/"); sc != "project:demorepo" || p != "C:/Users/dev/DemoRepo" {
-		t.Fatalf("parseRootURI windows URI mismatch: sc=%q p=%q", sc, p)
+	if sc, p := domain.ParseRootURI("file:///C:/Users/dev/DemoRepo/"); sc != "project:demorepo" || p != "C:/Users/dev/DemoRepo" {
+		t.Fatalf("ParseRootURI windows URI mismatch: sc=%q p=%q", sc, p)
 	}
-	if sc, p := parseRootURI(`C:\Users\dev\DemoRepo\`); sc != "project:demorepo" || p != `C:\Users\dev\DemoRepo` {
-		t.Fatalf("parseRootURI windows raw path mismatch: sc=%q p=%q", sc, p)
+	if sc, p := domain.ParseRootURI(`C:\Users\dev\DemoRepo\`); sc != "project:demorepo" || p != `C:\Users\dev\DemoRepo` {
+		t.Fatalf("ParseRootURI windows raw path mismatch: sc=%q p=%q", sc, p)
 	}
-	if sc, _ := parseRootURI("/"); sc != "" {
+	if sc, _ := domain.ParseRootURI("/"); sc != "" {
 		t.Fatalf("expected empty scope for root /, got %q", sc)
 	}
-	if sc, _ := parseRootURI("file:///C:/"); sc != "" {
+	if sc, _ := domain.ParseRootURI("file:///C:/"); sc != "" {
 		t.Fatalf("expected empty scope for Windows drive root file:///C:/, got %q", sc)
 	}
-	if sc, _ := parseRootURI(`C:\`); sc != "" {
+	if sc, _ := domain.ParseRootURI(`C:\`); sc != "" {
 		t.Fatalf("expected empty scope for Windows drive root C:\\, got %q", sc)
 	}
 
@@ -172,6 +172,22 @@ func TestMCPArgAndScopeHelpers(t *testing.T) {
 	_, r := newMCPTestDeps(t)
 	if sc, _ := r.Resolve(bCtx, "", ""); sc != "project:my-workspace" {
 		t.Fatalf("ScopeResolver bridge root = %q, want project:my-workspace", sc)
+	}
+	rootFallbackCtx := WithBridgeMeta(context.Background(), BridgeReqMeta{
+		SessionID: "bridge-sess-root",
+		Cwd:       "/",
+	})
+	if sc, _ := r.Resolve(rootFallbackCtx, "", ""); sc != "personal" {
+		t.Fatalf("ScopeResolver root cwd fallback = %q, want personal", sc)
+	}
+	if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+		homeFallbackCtx := WithBridgeMeta(context.Background(), BridgeReqMeta{
+			SessionID: "bridge-sess-home",
+			Cwd:       home,
+		})
+		if sc, _ := r.Resolve(homeFallbackCtx, "", ""); sc != "personal" {
+			t.Fatalf("ScopeResolver home cwd fallback = %q, want personal", sc)
+		}
 	}
 	if sc, _ := r.Resolve(bCtx, "global", ""); sc != "global" {
 		t.Fatalf("ScopeResolver explicit global = %q", sc)

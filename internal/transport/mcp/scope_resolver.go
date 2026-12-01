@@ -3,9 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
-	"path"
 	"strings"
 	"sync"
 	"time"
@@ -64,7 +62,7 @@ func hintScopeFor(hints map[string]string, keys ...string) string {
 }
 
 func resolveRootEntry(ctx context.Context, rawURI string, hints map[string]string, serverMode bool) (resolvedWorkspace, bool) {
-	parsedScope, cleanPath := parseRootURI(rawURI)
+	parsedScope, cleanPath := domain.ParseRootURI(rawURI)
 	if sc := hintScopeFor(hints, rawURI, cleanPath); sc != "" {
 		repoDir := ""
 		if !serverMode && cleanPath != "" {
@@ -77,7 +75,7 @@ func resolveRootEntry(ctx context.Context, rawURI string, hints map[string]strin
 			return resolvedWorkspace{scope: sc, repoDir: root}, true
 		}
 	}
-	if parsedScope == "" {
+	if parsedScope == "" || (!serverMode && !domain.IsValidProjectDir(cleanPath)) {
 		return resolvedWorkspace{}, false
 	}
 	repoDir := ""
@@ -147,7 +145,7 @@ func (r *ScopeResolver) sessionRoots(ctx context.Context) []resolvedWorkspace {
 }
 
 func effectiveWorkDir(ctx context.Context) string {
-	if bm, ok := BridgeMetaFromContext(ctx); ok && strings.TrimSpace(bm.Cwd) != "" {
+	if bm, ok := BridgeMetaFromContext(ctx); ok {
 		return strings.TrimSpace(bm.Cwd)
 	}
 	if domain.IsServerMode(ctx) {
@@ -222,8 +220,10 @@ func (r *ScopeResolver) Resolve(ctx context.Context, explicitScope, explicitRepo
 			return sc, git.ResolveRoot(wd)
 		}
 		if serverMode {
-			if base := strings.ToLower(domain.CanonicalPathBase(wd)); base != "" {
-				return "project:" + base, ""
+			if domain.IsValidProjectDir(wd) {
+				if base := strings.ToLower(domain.CanonicalPathBase(wd)); base != "" {
+					return "project:" + base, ""
+				}
 			}
 		} else if os.Getenv("PRAXIS_SCOPE") == "" {
 			if sc, repoDir := git.CanonicalScope(ctx, wd); sc != "" {
@@ -231,38 +231,21 @@ func (r *ScopeResolver) Resolve(ctx context.Context, explicitScope, explicitRepo
 			}
 			repoDir := git.ResolveRoot(wd)
 			target := repoDir
-			if target == "" {
+			if target == "" && domain.IsValidProjectDir(wd) {
 				target = wd
 			}
-			if base := strings.ToLower(domain.CanonicalPathBase(target)); base != "" {
-				return "project:" + base, repoDir
+			if target != "" {
+				if base := strings.ToLower(domain.CanonicalPathBase(target)); base != "" {
+					return "project:" + base, repoDir
+				}
 			}
 		}
 	}
+	if _, hasBM := BridgeMetaFromContext(ctx); hasBM || serverMode {
+		if env := strings.TrimSpace(os.Getenv("PRAXIS_DEFAULT_SCOPE")); env != "" {
+			return domain.NormalizeScope(env), ""
+		}
+		return "personal", ""
+	}
 	return domain.DefaultScope(), ""
-}
-
-func hasWindowsDrivePrefix(p string) bool {
-	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (len(p) == 2 || p[2] == '/' || p[2] == '\\')
-}
-
-func parseRootURI(rawURI string) (string, string) {
-	u, err := url.Parse(rawURI)
-	p := rawURI
-	if err == nil && (u.Scheme == "file" || u.Scheme == "") && u.Path != "" {
-		p = u.Path
-	}
-	if len(p) >= 3 && p[0] == '/' && hasWindowsDrivePrefix(p[1:]) {
-		p = p[1:]
-	}
-	cleanPath := strings.TrimRight(p, "/\\")
-	normPath := strings.ReplaceAll(cleanPath, "\\", "/")
-	if len(normPath) == 2 && hasWindowsDrivePrefix(normPath) {
-		return "", ""
-	}
-	base := strings.ToLower(strings.TrimSpace(path.Base(normPath)))
-	if base == "" || base == "." || base == "/" {
-		return "", ""
-	}
-	return "project:" + base, cleanPath
 }

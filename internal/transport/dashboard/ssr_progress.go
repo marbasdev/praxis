@@ -65,33 +65,6 @@ func orderedProgressScopes(ctx context.Context, d Deps, facets domain.DashboardF
 	return all, defScope
 }
 
-func formatProgressPageInfo(lang string, ov domain.ProgressOverview, isFiltered bool) string {
-	if ov.FilteredCount == 0 {
-		if lang == "ko" {
-			if isFiltered {
-				return fmt.Sprintf("조건에 맞는 기록 0건 (전체 %d건)", ov.TotalCount)
-			}
-			return "진행 기록 0건"
-		}
-		if isFiltered {
-			return fmt.Sprintf("0 matching entries (filtered from %d)", ov.TotalCount)
-		}
-		return "0 entries"
-	}
-	start := (ov.Page-1)*ov.PageSize + 1
-	end := min(ov.FilteredCount, ov.Page*ov.PageSize)
-	if lang == "ko" {
-		if isFiltered {
-			return fmt.Sprintf("필터 결과 %d건 중 %d–%d 표시 (전체 %d건)", ov.FilteredCount, start, end, ov.TotalCount)
-		}
-		return fmt.Sprintf("총 %d건 중 %d–%d 표시", ov.TotalCount, start, end)
-	}
-	if isFiltered {
-		return fmt.Sprintf("Showing %d–%d of %d (filtered from %d)", start, end, ov.FilteredCount, ov.TotalCount)
-	}
-	return fmt.Sprintf("Showing %d–%d of %d", start, end, ov.TotalCount)
-}
-
 func buildProgressView(ctx context.Context, d Deps, lang string, q url.Values) (ssrProgressData, error) {
 	facets, err := d.Memory.GetDashboardFacets(ctx)
 	if err != nil {
@@ -170,7 +143,7 @@ func buildProgressView(ctx context.Context, d Deps, lang string, q url.Values) (
 		RetentionDays:  d.Progress.GetRetentionPolicy(ctx).ProgressDays,
 		PageSizes:      []int{10, 20, 50},
 		PageNums:       buildPageNums(ov.Page, ov.TotalPages),
-		PageInfo:       formatProgressPageInfo(lang, ov, isFiltered),
+		PageInfo:       formatPageRangeInfo(lang, ov.Page, ov.PageSize, ov.FilteredCount, ov.TotalCount, isFiltered, "진행 기록", "entries", "entries"),
 	}, nil
 }
 

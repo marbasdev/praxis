@@ -22,7 +22,7 @@ flowchart LR
 | **인증 · 4계층 격리** | SHA-256 토큰(`prx_*`)과 HMAC-SHA256 `HttpOnly` 세션·계정 스위처 쿠키로 인증하며, 팀/프로젝트 규칙은 공유하고 `global`·`personal`은 계정별로 격리합니다. | `users`, `internal_secrets`, `.praxis/TEAM_RULES.md` 인메모리 캐시 |
 
 ### 이원화 가드레일 흐름 (`PreToolUse` · `Stop` · `git pre-commit`)
-1. **조회 즉시 통과 & 선반영 게이트 (`PreToolUse`)**: 읽기 전용 네이티브·MCP 도구(및 변동 없는 턴 내 `PreInvocation` 중간 스텝)는 추론 `0`회로 통과하되, 현재 턴에 미저장된 규칙 변경이 있으면 코드 수정 전에 먼저 규칙 저장을 요구합니다.
+1. **조회 즉시 통과 · SSOT 리다이렉트 & 선반영 게이트 (`PreToolUse`)**: 읽기 전용 네이티브·MCP·그래프 CLI 도구(및 변동 없는 턴 내 `PreInvocation` 중간 스텝)는 추론 `0`회로 통과하며, 외부 MCP 영속 규칙 저장은 Praxis SSOT로 리다이렉트하고 미저장된 규칙 변경이 있으면 코드 수정 전에 먼저 규칙 저장을 요구합니다.
 2. **위험 쉘 · 배치 코드 사전 차단 & 승인 위임 (`PreToolUse`)**: 되돌리기 어려운 쉘 명령, 배치 코드(`REPL` · `run_workflow`), 계획 검사를 로컬·팀 규칙과 대조해 불변식 위반은 즉시 차단(`Deny`)하고, 사전 확인 조건부 규칙은 트랜스크립트 `(제안 ↔ 응답)` 쌍 확인 후 미승인 시 호스트 네이티브 승인 UI(`force_ask` · `ask`)로 위임합니다.
 3. **무지연 편집 · 리팩터링 스냅샷 (`PreToolUse`)**: 일반 파일 편집과 외부 코드 그래프·에디터 MCP 편집/리팩터링(`call_mcp_tool` · `mcp__*`)은 흐름을 멈추지 않고 수정 대상 및 리팩터링 직전 Git dirty 스냅샷(`turn_pending_edits`)만 기록합니다.
 4. **턴 종료 자체 교정 (`Stop`) · 커밋 방어 · 규칙 다듬기**: 턴 종료 시 누적 diff를 스코프당 1회 검증해 재수정을 유도하고(`git-precommit` 최종 확인), 웹 콘솔 요청 시 `guardrail_logs` 차단 이력으로 기존 규칙 문안을 보강합니다.

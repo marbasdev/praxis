@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,7 +19,17 @@ const (
 	maxTurnBaselineBytes    = 128 * 1024
 	maxStopReverifyAttempts = 2
 	maxStopDisplayFiles     = 8
+	repoWatchPrefix         = "_repo_watch:"
+	maxRepoWatchDirtyFiles  = 512
 )
+
+func normSeenPathKey(scope, filePath string) string {
+	clean := filepath.Clean(filePath)
+	if runtime.GOOS == "windows" {
+		clean = strings.ToLower(clean)
+	}
+	return scope + "\x00" + clean
+}
 
 type pendingTurnEdit struct {
 	SessionID       string
@@ -45,7 +56,7 @@ func resolveCanonicalToolPath(rawPath, repoDir, cwd string) string {
 }
 
 func captureFileBaseline(path string) (exists int, content string) {
-	if strings.HasPrefix(path, "_unnamed:") {
+	if strings.HasPrefix(path, "_unnamed:") || strings.HasPrefix(path, repoWatchPrefix) {
 		return -1, ""
 	}
 	data, err := os.ReadFile(path)
@@ -58,32 +69,24 @@ func captureFileBaseline(path string) (exists int, content string) {
 	return 1, string(data)
 }
 
-func (s *Service) recordPendingTurnEdit(ctx context.Context, sid, scope, repoDir, toolName string, ev NormalizedHookEvent, snippet string) {
-	sid = domain.ScopedSessionID(ctx, sid)
-	if strings.TrimSpace(sid) == "" || s.db == nil {
-		return
-	}
-	sc := domain.NormalizeScope(scope)
-	targetPath := resolveCanonicalToolPath(ev.TargetPath, repoDir, ev.Cwd)
-	if targetPath == "" {
-		targetPath = "_unnamed:" + strings.ToLower(strings.TrimSpace(toolName))
-	}
-
+func (s *Service) resolveTurnInputForEdit(ctx context.Context, sc string, ev NormalizedHookEvent) string {
 	var turnInp string
 	if ev.SessionID != "" {
 		turnInp = s.mem.ActiveTurnInput(ctx, ev.SessionID, sc)
 	}
-	turnInp = domain.FirstNonEmpty(turnInp, ev.TurnPrompt)
+	return domain.FirstNonEmpty(turnInp, ev.TurnPrompt)
+}
 
-	now := time.Now().Unix()
-	s.clearStalePendingTurnEdits(ctx, sid, turnInp)
-
-	baselineExists, baselineContent := captureFileBaseline(targetPath)
-	fallbackSnippet := ""
-	if baselineExists == -1 {
-		fallbackSnippet = domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), maxTurnFallbackSnippetBytes)
+func (s *Service) upsertPendingTurnEditRow(ctx context.Context, sid, sc, targetPath, repoDir, turnInp string, baselineExists int, baselineContent, fallbackSnippet string, now int64, preserveExisting bool) {
+	if preserveExisting {
+		_, _ = s.db.ExecContext(ctx, `
+			INSERT OR IGNORE INTO turn_pending_edits (
+				session_id, scope, file_path, repo_dir, turn_input,
+				baseline_exists, baseline_content, fallback_snippet, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, sid, sc, targetPath, strings.TrimSpace(repoDir), turnInp, baselineExists, baselineContent, fallbackSnippet, now)
+		return
 	}
-
 	_, _ = s.db.ExecContext(ctx, `
 		INSERT INTO turn_pending_edits (
 			session_id, scope, file_path, repo_dir, turn_input,
@@ -102,8 +105,158 @@ func (s *Service) recordPendingTurnEdit(ctx context.Context, sid, scope, repoDir
 				ELSE turn_pending_edits.fallback_snippet
 			END
 	`, sid, sc, targetPath, strings.TrimSpace(repoDir), turnInp, baselineExists, baselineContent, fallbackSnippet, now)
+}
+
+func (s *Service) recordPendingTurnEdits(ctx context.Context, sid, scope, gitRepoDir, rootOrRepoDir, toolName string, ev NormalizedHookEvent, snippet string) {
+	sid = domain.ScopedSessionID(ctx, sid)
+	if strings.TrimSpace(sid) == "" || s.db == nil {
+		return
+	}
+	sc := domain.NormalizeScope(scope)
+	turnInp := s.resolveTurnInputForEdit(ctx, sc, ev)
+	now := time.Now().Unix()
+	s.clearStalePendingTurnEdits(ctx, sid, turnInp)
+
+	rawPaths := ev.TargetPaths
+	if len(rawPaths) == 0 && strings.TrimSpace(ev.TargetPath) != "" {
+		rawPaths = []string{ev.TargetPath}
+	}
+
+	for i, rawP := range rawPaths {
+		targetPath := resolveCanonicalToolPath(rawP, rootOrRepoDir, ev.Cwd)
+		if targetPath == "" {
+			continue
+		}
+		pathScope := sc
+		pathRoot := rootOrRepoDir
+		if i > 0 {
+			if psc, prepo := scopeAndRepoFromPath(filepath.Dir(targetPath)); psc != "" {
+				pathScope = psc
+				if prepo != "" {
+					pathRoot = prepo
+				} else {
+					pathRoot = filepath.Dir(targetPath)
+				}
+			}
+		}
+		baselineExists, baselineContent := captureFileBaseline(targetPath)
+		fallbackSnippet := ""
+		if baselineExists == -1 {
+			fallbackSnippet = domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), maxTurnFallbackSnippetBytes)
+		}
+		s.upsertPendingTurnEditRow(ctx, sid, pathScope, targetPath, pathRoot, turnInp, baselineExists, baselineContent, fallbackSnippet, now, false)
+	}
+
+	if gitRepoDir != "" && (len(rawPaths) == 0 || domain.IsMultiFileRefactorTool(toolName, ev.ToolInput)) {
+		s.recordPendingRepoWatch(ctx, sid, sc, gitRepoDir, turnInp, now)
+	} else if len(rawPaths) == 0 {
+		targetPath := "_unnamed:" + strings.ToLower(strings.TrimSpace(toolName))
+		fallbackSnippet := domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), maxTurnFallbackSnippetBytes)
+		s.upsertPendingTurnEditRow(ctx, sid, sc, targetPath, rootOrRepoDir, turnInp, -1, "", fallbackSnippet, now, false)
+	}
 
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM turn_pending_edits WHERE updated_at < ?`, now-7200)
+}
+
+func (s *Service) recordPendingRepoWatch(ctx context.Context, sid, sc, repoDir, turnInp string, now int64) {
+	cleanRepo := filepath.Clean(strings.TrimSpace(repoDir))
+	if cleanRepo == "" {
+		return
+	}
+	sentinel := repoWatchPrefix + cleanRepo
+	var existing int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM turn_pending_edits WHERE session_id = ? AND scope = ? AND file_path = ?`,
+		sid, sc, sentinel).Scan(&existing); err == nil {
+		return
+	}
+	if dirtyRels, err := git.DirtyPaths(ctx, cleanRepo); err == nil {
+		limit := len(dirtyRels)
+		if limit > maxRepoWatchDirtyFiles {
+			limit = maxRepoWatchDirtyFiles
+		}
+		for _, rel := range dirtyRels[:limit] {
+			absPath := filepath.Clean(filepath.Join(cleanRepo, filepath.FromSlash(rel)))
+			baseExists, baseContent := captureFileBaseline(absPath)
+			s.upsertPendingTurnEditRow(ctx, sid, sc, absPath, cleanRepo, turnInp, baseExists, baseContent, "", now, true)
+		}
+	}
+	s.upsertPendingTurnEditRow(ctx, sid, sc, sentinel, cleanRepo, turnInp, -1, "", "", now, true)
+}
+
+func (s *Service) expandRepoWatchEdits(ctx, persistCtx context.Context, sid string, edits []pendingTurnEdit) []pendingTurnEdit {
+	hasWatch := false
+	for _, e := range edits {
+		if strings.HasPrefix(e.FilePath, repoWatchPrefix) {
+			hasWatch = true
+			break
+		}
+	}
+	if !hasWatch {
+		return edits
+	}
+	scopedSID := domain.ScopedSessionID(ctx, sid)
+	seen := make(map[string]bool, len(edits))
+	out := make([]pendingTurnEdit, 0, len(edits))
+	var watches []pendingTurnEdit
+	for _, e := range edits {
+		if strings.HasPrefix(e.FilePath, repoWatchPrefix) {
+			watches = append(watches, e)
+			continue
+		}
+		seen[normSeenPathKey(e.Scope, e.FilePath)] = true
+		out = append(out, e)
+	}
+	now := time.Now().Unix()
+	for _, w := range watches {
+		repoDir := strings.TrimSpace(strings.TrimPrefix(w.FilePath, repoWatchPrefix))
+		if repoDir == "" {
+			repoDir = strings.TrimSpace(w.RepoDir)
+		}
+		if repoDir == "" {
+			continue
+		}
+		dirtyRels, err := git.DirtyPaths(ctx, repoDir)
+		if err != nil {
+			continue
+		}
+		limit := len(dirtyRels)
+		if limit > maxRepoWatchDirtyFiles {
+			limit = maxRepoWatchDirtyFiles
+		}
+		for _, rel := range dirtyRels[:limit] {
+			absPath := filepath.Clean(filepath.Join(repoDir, filepath.FromSlash(rel)))
+			key := normSeenPathKey(w.Scope, absPath)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			blob, existedAtHead, _ := git.ReadBlobAtRef(ctx, repoDir, "HEAD", rel)
+			baseExists := 0
+			baseContent := ""
+			if existedAtHead {
+				if len(blob) > maxTurnBaselineBytes || !utf8.Valid(blob) || bytes.IndexByte(blob, 0) >= 0 {
+					baseExists = -1
+				} else {
+					baseExists = 1
+					baseContent = string(blob)
+				}
+			}
+			if scopedSID != "" {
+				s.upsertPendingTurnEditRow(persistCtx, scopedSID, w.Scope, absPath, repoDir, w.TurnInput, baseExists, baseContent, "", now, true)
+			}
+			out = append(out, pendingTurnEdit{
+				SessionID:       scopedSID,
+				Scope:           w.Scope,
+				FilePath:        absPath,
+				RepoDir:         repoDir,
+				TurnInput:       w.TurnInput,
+				BaselineExists:  baseExists,
+				BaselineContent: baseContent,
+			})
+		}
+	}
+	return out
 }
 
 func (s *Service) clearPreviousTurnEdits(ctx context.Context, rawSID, turnInput string) {
@@ -312,6 +465,12 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 	} else {
 		edits, err := s.loadPendingTurnEdits(ctx, sid)
 		if err != nil || len(edits) == 0 {
+			s.mem.ClearTurnStopRetries(persistCtx, sid)
+			return codec.FormatEmpty()
+		}
+		edits = s.expandRepoWatchEdits(ctx, persistCtx, sid, edits)
+		if len(edits) == 0 {
+			s.clearPendingTurnEdits(persistCtx, sid)
 			s.mem.ClearTurnStopRetries(persistCtx, sid)
 			return codec.FormatEmpty()
 		}

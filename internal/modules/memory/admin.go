@@ -25,7 +25,11 @@ func (s *Service) GetConfigMap(ctx context.Context) map[string]string {
 
 // SaveConfig persists configuration key/value entries into SQLite config with 0600 permissions.
 func (s *Service) SaveConfig(ctx context.Context, pairs map[string]string) error {
-	return config.SaveConfig(ctx, s.db, s.dbPath, pairs)
+	if err := config.SaveConfig(ctx, s.db, s.dbPath, pairs); err != nil {
+		return err
+	}
+	s.bus.Publish("memories")
+	return nil
 }
 
 func (s *Service) GetThresholds(ctx context.Context) domain.Thresholds {
@@ -73,7 +77,7 @@ func (s *Service) SaveThresholds(ctx context.Context, th domain.Thresholds) (dom
 		"min_relevance":      th.MinRelevance,
 		"min_rel_confidence": th.MinRelConfidence,
 	}
-	return th, s.withTx(ctx, func(tx *sql.Tx) error {
+	if err := s.withTx(ctx, func(tx *sql.Tx) error {
 		for k, v := range pairs {
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO settings(key, val) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val`,
@@ -82,7 +86,11 @@ func (s *Service) SaveThresholds(ctx context.Context, th domain.Thresholds) (dom
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return th, err
+	}
+	s.bus.Publish("memories")
+	return th, nil
 }
 
 func (s *Service) GetDashboardStatsForScope(ctx context.Context, scopeFilter string) (domain.DashboardStats, error) {

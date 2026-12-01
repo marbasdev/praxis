@@ -222,6 +222,42 @@ func CollectPendingCommits(ctx context.Context, repoRoot, lastCommit string, max
 	return head, commits
 }
 
+func DirtyPaths(parent context.Context, repoDir string) ([]string, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	raw, err := cmd.Output()
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	tokens := strings.Split(string(raw), "\x00")
+	seen := make(map[string]bool, len(tokens))
+	var out []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 || tok[2] != ' ' {
+			continue
+		}
+		statusX := tok[0]
+		add(tok[3:])
+		if (statusX == 'R' || statusX == 'C') && i+1 < len(tokens) {
+			i++
+			add(tokens[i])
+		}
+	}
+	return out, nil
+}
+
 func DiffFile(ctx context.Context, repoDir, filePath string) string {
 	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(filePath) == "" {
 		return ""

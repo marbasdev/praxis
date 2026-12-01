@@ -235,6 +235,24 @@ func (s *Service) ExecuteHook(ctx context.Context, mode string, rawStdin []byte,
 	}
 }
 
+func buildTargetsStateSig(targets []hookWorkspaceTarget) string {
+	var sb strings.Builder
+	for i, t := range targets {
+		if i > 0 {
+			sb.WriteByte('|')
+		}
+		sb.WriteString(t.Scope)
+		if t.RepoDir != "" {
+			if info, err := os.Stat(filepath.Join(t.RepoDir, ".praxis", "TEAM_RULES.md")); err == nil {
+				fmt.Fprintf(&sb, "@%d:%d", info.ModTime().UnixNano(), info.Size())
+			} else {
+				sb.WriteString("@none")
+			}
+		}
+	}
+	return sb.String()
+}
+
 func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, targets []hookWorkspaceTarget, sid string) (string, int, error) {
 	isStart := ev.Phase == domain.HookPhaseSessionStart
 	if isStart {
@@ -242,6 +260,11 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 	}
 
 	ctx, combinedTask, compacted := s.prepareContextTurn(ctx, ev, sid, isStart)
+	stateSig := buildTargetsStateSig(targets)
+	if !isStart && !compacted && ev.Raw.InvocationNum > 0 && !s.mem.IsAutoGitSyncEnabled() &&
+		s.mem.CanSkipMidTurnContext(ctx, sid, ev.Prompt, stateSig) {
+		return codec.FormatEmpty()
+	}
 	refreshSession := isStart || compacted
 	if isStart {
 		s.clearPendingTurnEdits(ctx, sid)
@@ -260,10 +283,14 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 	var bodyParts []string
 	anyNewFacts := false
 	anySyncMsg := false
+	allTargetsOK := true
 
 	for idx, t := range targets {
 		scopeNames = append(scopeNames, t.Scope)
-		parts, hasNew, hasSync := s.collectTargetContext(ctx, sid, idx, len(targets), t, ev.SessionID, ev.Prompt, combinedTask, isStart, engineReady, refreshSession, ev.ClientCtx)
+		parts, hasNew, hasSync, ok := s.collectTargetContext(ctx, sid, idx, len(targets), t, ev.SessionID, ev.Prompt, combinedTask, isStart, engineReady, refreshSession, ev.ClientCtx)
+		if !ok {
+			allTargetsOK = false
+		}
 		if hasNew {
 			anyNewFacts = true
 		}
@@ -275,6 +302,9 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 	if setupMsg != "" {
 		anySyncMsg = true
 		bodyParts = append(bodyParts, setupMsg)
+	}
+	if !isStart && engineReady && allTargetsOK && strings.TrimSpace(ev.Prompt) != "" {
+		s.mem.RecordMidTurnContextStamp(ctx, sid, ev.Prompt, stateSig)
 	}
 
 	if !isStart && !anyNewFacts && !anySyncMsg {
@@ -307,7 +337,7 @@ func (s *Service) collectTargetContext(
 	explicitSID, rawUserPrompt, combinedTask string,
 	isStart, engineReady, refreshSession bool,
 	clientCtx *domain.ClientHookContext,
-) ([]string, bool, bool) {
+) ([]string, bool, bool, bool) {
 	localCtx, localCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	s.rememberRepo(localCtx, t.Scope, t.RepoDir)
 	if explicitSID != "" {
@@ -360,9 +390,9 @@ func (s *Service) collectTargetContext(
 			}
 		}
 		if len(fallbackParts) > 0 {
-			return fallbackParts, false, true
+			return fallbackParts, false, true, false
 		}
-		return nil, false, false
+		return nil, false, false, false
 	}
 
 	qOut = strings.TrimSpace(qOut)
@@ -382,7 +412,7 @@ func (s *Service) collectTargetContext(
 			parts = append(parts, msg)
 		}
 	}
-	return parts, hasNew, hasSync
+	return parts, hasNew, hasSync, true
 }
 
 func (s *Service) checkTurnPreMutateGate(ctx context.Context, ev NormalizedHookEvent, scope string) (string, []int64) {

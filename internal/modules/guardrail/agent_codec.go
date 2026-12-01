@@ -38,6 +38,7 @@ type hookPayload struct {
 	TranscriptPathCamel string        `json:"transcriptPath"`
 	WorkspacePaths      []string      `json:"workspacePaths"`
 	LastUserInput       string        `json:"lastUserInput"`
+	InvocationNum       int           `json:"invocationNum"`
 	ToolCall            *hookToolCall `json:"toolCall"`
 	FullyIdle           *bool         `json:"fullyIdle"`
 	TerminationReason   string        `json:"terminationReason"`
@@ -49,23 +50,25 @@ type hookPayload struct {
 }
 
 type NormalizedHookEvent struct {
-	Mode       string
-	Agent      string
-	Phase      domain.HookPhase
-	Valid      bool
-	Raw        hookPayload
-	SessionID  string
-	Account    string
-	Cwd        string
-	Scope      string
-	Source     string
-	Transcript string
-	Prompt     string
-	TurnPrompt string
-	ToolName   string
-	ToolInput  map[string]any
-	TargetPath string
-	ClientCtx  *domain.ClientHookContext
+	Mode        string
+	Agent       string
+	Phase       domain.HookPhase
+	Valid       bool
+	Raw         hookPayload
+	SessionID   string
+	Account     string
+	Cwd         string
+	Scope       string
+	Source      string
+	Transcript  string
+	Prompt      string
+	TurnPrompt  string
+	ToolName    string
+	ToolInput   map[string]any
+	TargetPath  string
+	TargetPaths []string
+	IsMCP       bool
+	ClientCtx   *domain.ClientHookContext
 }
 
 func decodeHookEvent(mode string, rawStdin []byte) NormalizedHookEvent {
@@ -96,26 +99,33 @@ func decodeHookEvent(mode string, rawStdin []byte) NormalizedHookEvent {
 		toolName = "git-commit"
 	}
 
-	targetPath := domain.ExtractTargetFilePath(toolIn)
+	toolName, toolIn, isMCP := domain.UnwrapToolCall(toolName, toolIn)
+	targetPaths := domain.ExtractTargetFilePaths(toolIn)
+	targetPath := ""
+	if len(targetPaths) > 0 {
+		targetPath = targetPaths[0]
+	}
 
 	return NormalizedHookEvent{
-		Mode:       m,
-		Agent:      agentID,
-		Phase:      phase,
-		Valid:      ok,
-		Raw:        p,
-		SessionID:  domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
-		Account:    strings.TrimSpace(p.Account),
-		Cwd:        domain.FirstNonEmpty(p.Cwd, p.Workspace),
-		Scope:      strings.TrimSpace(p.Scope),
-		Source:     strings.TrimSpace(p.Source),
-		Transcript: domain.FirstNonEmpty(p.TranscriptPath, p.TranscriptPathCamel),
-		Prompt:     domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput, p.Message),
-		TurnPrompt: domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput),
-		ToolName:   toolName,
-		ToolInput:  toolIn,
-		TargetPath: targetPath,
-		ClientCtx:  p.ClientCtx,
+		Mode:        m,
+		Agent:       agentID,
+		Phase:       phase,
+		Valid:       ok,
+		Raw:         p,
+		SessionID:   domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
+		Account:     strings.TrimSpace(p.Account),
+		Cwd:         domain.FirstNonEmpty(p.Cwd, p.Workspace),
+		Scope:       strings.TrimSpace(p.Scope),
+		Source:      strings.TrimSpace(p.Source),
+		Transcript:  domain.FirstNonEmpty(p.TranscriptPath, p.TranscriptPathCamel),
+		Prompt:      domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput, p.Message),
+		TurnPrompt:  domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput),
+		ToolName:    toolName,
+		ToolInput:   toolIn,
+		TargetPath:  targetPath,
+		TargetPaths: targetPaths,
+		IsMCP:       isMCP,
+		ClientCtx:   p.ClientCtx,
 	}
 }
 

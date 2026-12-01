@@ -45,6 +45,13 @@ type relEvalCacheEntry struct {
 	checked map[int64]string
 }
 
+type midTurnContextStamp struct {
+	prompt    string
+	scopesSig string
+	busSeq    uint64
+	noticeSeq uint64
+}
+
 type Service struct {
 	db               *sql.DB
 	dbPath           string
@@ -55,12 +62,15 @@ type Service struct {
 	sentTouch        map[string]time.Time
 	relCache         map[string]*relEvalCacheEntry
 	relTouch         map[string]time.Time
+	turnCache        map[string]midTurnContextStamp
+	turnTouch        map[string]time.Time
 	syncSeen         map[string]string
 	syncTouch        map[string]time.Time
 	autoGitSync      bool
 	mutListeners     []MutationListener
 	extraProviders   []ExtraFactsProvider
 	lastSessionSweep atomic.Int64
+	noticeSeq        atomic.Uint64
 }
 
 func New(db *sql.DB, dbPath string, rtr *router.Router, bus *eventbus.Bus) *Service {
@@ -79,6 +89,8 @@ func New(db *sql.DB, dbPath string, rtr *router.Router, bus *eventbus.Bus) *Serv
 		sentTouch: make(map[string]time.Time),
 		relCache:  make(map[string]*relEvalCacheEntry),
 		relTouch:  make(map[string]time.Time),
+		turnCache: make(map[string]midTurnContextStamp),
+		turnTouch: make(map[string]time.Time),
 		syncSeen:  make(map[string]string),
 		syncTouch: make(map[string]time.Time),
 	}

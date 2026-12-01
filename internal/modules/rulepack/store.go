@@ -335,7 +335,10 @@ func (s *Service) IngestTeamRuleDoc(ctx context.Context, rawScope, rawMarkdown s
 	}
 	raw := []byte(rawMarkdown)
 	if len(strings.TrimSpace(rawMarkdown)) == 0 {
-		s.setCache(ctx, sc, &cachedRulePack{})
+		if prev := s.getCache(ctx, sc); prev == nil || prev.hash != "" {
+			s.setCache(ctx, sc, &cachedRulePack{})
+			s.notifyChange()
+		}
 		return nil
 	}
 	hash := CanonicalHash(raw)
@@ -354,6 +357,7 @@ func (s *Service) IngestTeamRuleDoc(ctx context.Context, rawScope, rawMarkdown s
 	if s.mem != nil && len(rules) > 0 {
 		s.mem.RegisterTeamRulesTaxonomy(ctx, sc, rules)
 	}
+	s.notifyChange()
 	return nil
 }
 

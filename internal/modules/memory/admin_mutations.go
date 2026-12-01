@@ -269,6 +269,7 @@ func (s *Service) UpdateMemoryAccount(ctx context.Context, id int64, rawAccount 
 		return err
 	}
 	s.clearSessionIDs(id)
+	s.bus.Publish("memories")
 	return nil
 }
 
@@ -291,6 +292,7 @@ func (s *Service) UpdateMemoryTags(ctx context.Context, id int64, rawTags string
 		return err
 	}
 	s.clearSessionIDs(id)
+	s.bus.Publish("memories")
 	return nil
 }
 

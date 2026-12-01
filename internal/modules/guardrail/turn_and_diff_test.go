@@ -1213,4 +1213,106 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 			t.Fatalf("expected repo-prefixed violating files capped at 8 with (+2 more), got:\n%s", stopOut)
 		}
 	})
+
+	t.Run("external_mcp_edit_and_midturn_fastpath_coexist_without_contention", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary unavailable")
+		}
+		eval := &contextAwareVerifyEval{
+			violateSubstr: "FORBIDDEN_MCP_CALL",
+			stubEval: stubEval{
+				dec: domain.MutationDecision{
+					Category: "architecture", Tier: "rule", IsPermanent: 0.95, Action: "INSERT", Confidence: 0.95,
+				},
+			},
+		}
+		st := newTestStack(t, ":memory:", eval)
+		if _, err := st.mem.CommitMemory(ctx, "Never call FORBIDDEN_MCP_CALL", "architecture", "global"); err != nil {
+			t.Fatal(err)
+		}
+		activeRules, err := st.mem.LoadActiveFacts(ctx, "global", "global", "")
+		if err != nil || len(activeRules) == 0 {
+			t.Fatalf("expected committed global rule, got len=%d err=%v", len(activeRules), err)
+		}
+		ruleID := activeRules[0].ID
+		eval.dec = domain.MutationDecision{Action: "IGNORE"}
+
+		repo := filepath.Join(t.TempDir(), "mcp-coexist")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init")
+		runGit("config", "user.name", "Test")
+		runGit("config", "user.email", "test@example.com")
+		preDirty := filepath.Join(repo, "pre_dirty.go")
+		callerFile := filepath.Join(repo, "caller.go")
+		_ = os.WriteFile(preDirty, []byte("package m\n"), 0o600)
+		_ = os.WriteFile(callerFile, []byte("package m\nfunc run() {}\n"), 0o600)
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+
+		// Pre-existing dirty worktree file before turn must not be false-flagged on Stop.
+		_ = os.WriteFile(preDirty, []byte("package m\nfunc old() { FORBIDDEN_MCP_CALL() }\n"), 0o600)
+
+		startReq, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}})
+		_, _, _ = st.gr.ExecuteHook(ctx, "antigravity-start", startReq, repo)
+
+		turn0, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 0})
+		_, _, _ = st.gr.ExecuteHook(ctx, "antigravity-turn", turn0, repo)
+
+		turn1, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 1})
+		if out1, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turn1, repo); err != nil || out1 != "{}" {
+			t.Fatalf("expected mid-turn invocationNum=1 fast-path '{}', got %q err=%v", out1, err)
+		}
+		pinned := true
+		if err := st.mem.UpdateMemoryFull(ctx, ruleID, "", "", nil, "Never call FORBIDDEN_MCP_CALL anywhere", &pinned); err != nil {
+			t.Fatal(err)
+		}
+		turn2, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 2})
+		if out2, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turn2, repo); err != nil || !strings.Contains(out2, "Updated #") {
+			t.Fatalf("expected mid-turn rule update to invalidate fast-path and deliver delta, got %q err=%v", out2, err)
+		}
+
+		// Read-only external MCP tool via call_mcp_tool must allow immediately with 0 VerifyPlan calls.
+		readMCP, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "call_mcp_tool",
+				"args": map[string]any{"ServerName": "gortex", "ToolName": "search", "Arguments": map[string]any{"query": "FORBIDDEN_MCP_CALL"}},
+			},
+		})
+		if out, code, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", readMCP, repo); err != nil || code != 0 || out != `{"decision":"allow"}` || len(eval.capturedPlans) != 0 {
+			t.Fatalf("expected read-only MCP tool to pass with 0 VerifyPlan calls, got code=%d out=%q plans=%d err=%v", code, out, len(eval.capturedPlans), err)
+		}
+
+		// Workspace-wide MCP refactor with symbol-only args must arm repo-watch and catch caller.go mutation on Stop while ignoring pre_dirty.go.
+		refMCP, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "call_mcp_tool",
+				"args": map[string]any{"ServerName": "gortex", "ToolName": "refactor", "Arguments": map[string]any{"operation": "rename", "symbol": "run", "new_name": "FORBIDDEN_MCP_CALL"}},
+			},
+		})
+		if out, code, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", refMCP, repo); err != nil || code != 0 || out != `{"decision":"allow"}` {
+			t.Fatalf("expected MCP refactor pretool allow, got code=%d out=%q err=%v", code, out, err)
+		}
+		_ = os.WriteFile(callerFile, []byte("package m\nfunc FORBIDDEN_MCP_CALL() {}\n"), 0o600)
+
+		stopReq, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}})
+		stopOut, stopCode, err := st.gr.ExecuteHook(ctx, "antigravity-stop", stopReq, repo)
+		if err != nil || stopCode != 0 || !strings.Contains(stopOut, `"decision":"continue"`) || !strings.Contains(stopOut, "caller.go") {
+			t.Fatalf("expected Stop hook to catch MCP refactor violation in caller.go, got code=%d out=%q err=%v", stopCode, stopOut, err)
+		}
+		if strings.Contains(stopOut, "pre_dirty.go") {
+			t.Fatalf("expected pre-existing dirty file pre_dirty.go not to be flagged, got:\n%s", stopOut)
+		}
+	})
 }

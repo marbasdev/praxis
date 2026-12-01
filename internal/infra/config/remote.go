@@ -342,6 +342,62 @@ func ClearClientTurnBaselines(dataDir, sessionID string) {
 	}
 }
 
+const clientRepoWatchPrefix = "_repo_watch:"
+
+func RecordClientRepoWatch(dataDir, sessionID, scope, repoDir string) {
+	cleanRepo := filepath.Clean(strings.TrimSpace(repoDir))
+	if cleanRepo == "" {
+		return
+	}
+	SeedClientExplicitBaseline(dataDir, sessionID, scope, clientRepoWatchPrefix+cleanRepo, "", -1, "")
+}
+
+func SeedClientExplicitBaseline(dataDir, sessionID, scope, filePath, displayPath string, exists int, content string) {
+	p := clientTurnStatePath(dataDir, sessionID)
+	if p == "" || strings.TrimSpace(filePath) == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	entries := loadClientTurnBaselines(p)
+	clean := filePath
+	if !strings.HasPrefix(filePath, clientRepoWatchPrefix) {
+		clean = filepath.Clean(filePath)
+	}
+	for _, e := range entries {
+		if e.FilePath == clean && e.Scope == scope {
+			return
+		}
+	}
+	entries = append(entries, ClientTurnEditEntry{
+		Scope:           scope,
+		FilePath:        clean,
+		DisplayPath:     displayPath,
+		BaselineExists:  exists,
+		BaselineContent: content,
+		UpdatedAt:       time.Now().Unix(),
+	})
+	if b, err := json.Marshal(entries); err == nil {
+		_ = writeFileAtomic0600(p, b)
+	}
+}
+
+func ListClientWatchedRepos(dataDir, sessionID string) [][2]string {
+	p := clientTurnStatePath(dataDir, sessionID)
+	if p == "" {
+		return nil
+	}
+	var out [][2]string
+	for _, e := range loadClientTurnBaselines(p) {
+		if strings.HasPrefix(e.FilePath, clientRepoWatchPrefix) {
+			repo := strings.TrimSpace(strings.TrimPrefix(e.FilePath, clientRepoWatchPrefix))
+			if repo != "" {
+				out = append(out, [2]string{e.Scope, repo})
+			}
+		}
+	}
+	return out
+}
+
 func RecordClientTurnBaseline(dataDir, sessionID, scope, filePath, displayPath string) {
 	p := clientTurnStatePath(dataDir, sessionID)
 	if p == "" || strings.TrimSpace(filePath) == "" {
@@ -413,6 +469,9 @@ func ConsumeClientTurnDiffs(dataDir, sessionID string, clear bool) []domain.Hook
 	}
 	var out []domain.HookDiffSection
 	for _, e := range entries {
+		if strings.HasPrefix(e.FilePath, clientRepoWatchPrefix) {
+			continue
+		}
 		data, err := os.ReadFile(e.FilePath)
 		if os.IsNotExist(err) {
 			if e.BaselineExists == 1 && strings.TrimSpace(e.BaselineContent) != "" {

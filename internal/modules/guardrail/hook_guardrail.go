@@ -93,7 +93,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 
 	if ev.Phase == domain.HookPhasePreTool && strings.TrimSpace(ev.Raw.ProposedPlan) == "" && domain.IsFileEditTool(toolName) {
 		if ev.ClientCtx == nil || !ev.ClientCtx.RemoteManagedEdit {
-			s.recordPendingTurnEdit(ctx, sid, scope, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
+			s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
 		}
 		return codec.FormatAllowPreTool()
 	}

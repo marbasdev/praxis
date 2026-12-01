@@ -74,6 +74,8 @@ func (s *Service) snapshotSessionSeen(ctx context.Context, sessionID string, ref
 	defer s.mu.Unlock()
 	if refresh {
 		s.sent[sessionID] = make(map[int64]bool)
+		delete(s.turnCache, sessionID)
+		delete(s.turnTouch, sessionID)
 		prefix := sessionID + "\x00"
 		for k := range s.relCache {
 			if strings.HasPrefix(k, prefix) {
@@ -705,6 +707,57 @@ func (s *Service) ActiveTurnOverride(ctx context.Context, sessionID, rawScope, f
 	return out
 }
 
+func (s *Service) CanSkipMidTurnContext(ctx context.Context, sessionID, prompt, scopesSig string) bool {
+	if s == nil {
+		return false
+	}
+	sid := domain.ScopedSessionID(ctx, sessionID)
+	inp := strings.TrimSpace(prompt)
+	if sid == "" || inp == "" {
+		return false
+	}
+	curBus := s.bus.Seq()
+	curNotice := s.noticeSeq.Load()
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sent[sid] == nil {
+		return false
+	}
+	stamp, ok := s.turnCache[sid]
+	if !ok || stamp.prompt != inp || stamp.scopesSig != scopesSig || stamp.busSeq != curBus || stamp.noticeSeq != curNotice {
+		return false
+	}
+	touchBoundedMapLocked(s.turnCache, &s.turnTouch, sid, now)
+	return true
+}
+
+func (s *Service) RecordMidTurnContextStamp(ctx context.Context, sessionID, prompt, scopesSig string) {
+	if s == nil {
+		return
+	}
+	sid := domain.ScopedSessionID(ctx, sessionID)
+	inp := strings.TrimSpace(prompt)
+	if sid == "" || inp == "" {
+		return
+	}
+	stamp := midTurnContextStamp{
+		prompt:    inp,
+		scopesSig: scopesSig,
+		busSeq:    s.bus.Seq(),
+		noticeSeq: s.noticeSeq.Load(),
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.turnCache == nil {
+		s.turnCache = make(map[string]midTurnContextStamp)
+	}
+	s.turnCache[sid] = stamp
+	touchBoundedMapLocked(s.turnCache, &s.turnTouch, sid, now)
+	s.mu.Unlock()
+}
+
 func (s *Service) SetTurnPartialNotice(ctx context.Context, sessionID, rawScope, notice string) {
 	if s == nil || s.db == nil {
 		return
@@ -723,6 +776,7 @@ func (s *Service) SetTurnPartialNotice(ctx context.Context, sessionID, rawScope,
 			partial_notice = excluded.partial_notice,
 			updated_at = excluded.updated_at
 	`, sid, sc, msg, now)
+	s.noticeSeq.Add(1)
 }
 
 func (s *Service) ConsumeTurnPartialNotice(ctx context.Context, sessionID, rawScope string) string {

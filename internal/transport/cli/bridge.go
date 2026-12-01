@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"praxis/internal/domain"
 	"praxis/internal/infra/config"
@@ -417,14 +418,18 @@ func runStdioDaemonBridge(addr, dbPath, modelsDir string, ensureFn ensureDaemonF
 }
 
 type hookInputPeek struct {
-	SessionID      string
-	Cwd            string
-	WorkspacePaths []string
-	Scope          string
-	Prompt         string
-	ToolName       string
-	TargetPath     string
-	TranscriptPath string
+	SessionID          string
+	Cwd                string
+	WorkspacePaths     []string
+	Scope              string
+	Prompt             string
+	InvocationNum      int
+	ContinuationActive bool
+	ToolName           string
+	ToolInput          map[string]any
+	TargetPath         string
+	TargetPaths        []string
+	TranscriptPath     string
 }
 
 func peekHookInput(rawStdin []byte) hookInputPeek {
@@ -446,6 +451,8 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 		Prompt              string         `json:"prompt"`
 		UserPrompt          string         `json:"user_prompt"`
 		LastUserInput       string         `json:"lastUserInput"`
+		InvocationNum       int            `json:"invocationNum"`
+		ContinuationActive  bool           `json:"continuationActive"`
 		ToolName            string         `json:"tool_name"`
 		Tool                string         `json:"tool"`
 		ToolInput           map[string]any `json:"tool_input"`
@@ -469,18 +476,28 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 	if toolName == "" && p.ToolCall != nil {
 		toolName = strings.TrimSpace(p.ToolCall.Name)
 	}
+	toolName, toolIn, _ = domain.UnwrapToolCall(toolName, toolIn)
+	targetPaths := domain.ExtractTargetFilePaths(toolIn)
+	targetPath := ""
+	if len(targetPaths) > 0 {
+		targetPath = targetPaths[0]
+	}
 	var paths []string
 	paths = append(paths, p.WorkspacePaths...)
 	paths = append(paths, p.WorkspaceRoots...)
 	return hookInputPeek{
-		SessionID:      domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
-		Cwd:            domain.FirstNonEmpty(p.Cwd, p.Workspace),
-		WorkspacePaths: paths,
-		Scope:          strings.TrimSpace(p.Scope),
-		Prompt:         domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput),
-		ToolName:       toolName,
-		TargetPath:     domain.ExtractTargetFilePath(toolIn),
-		TranscriptPath: domain.FirstNonEmpty(p.TranscriptPath, p.TranscriptPathCamel),
+		SessionID:          domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
+		Cwd:                domain.FirstNonEmpty(p.Cwd, p.Workspace),
+		WorkspacePaths:     paths,
+		Scope:              strings.TrimSpace(p.Scope),
+		Prompt:             domain.FirstNonEmpty(p.Prompt, p.UserPrompt, p.LastUserInput),
+		InvocationNum:      p.InvocationNum,
+		ContinuationActive: p.ContinuationActive,
+		ToolName:           toolName,
+		ToolInput:          toolIn,
+		TargetPath:         targetPath,
+		TargetPaths:        targetPaths,
+		TranscriptPath:     domain.FirstNonEmpty(p.TranscriptPath, p.TranscriptPathCamel),
 	}
 }
 
@@ -736,18 +753,78 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 	case domain.HookPhaseSessionStart:
 		config.ClearClientTurnBaselines(dataDir, effSID)
 	case domain.HookPhaseTurn:
-		if strings.TrimSpace(peek.Prompt) != "" {
+		if peek.InvocationNum == 0 && !peek.ContinuationActive && strings.TrimSpace(peek.Prompt) != "" {
 			config.ClearClientTurnBaselines(dataDir, effSID)
 		}
 	case domain.HookPhasePreTool:
-		if domain.IsFileEditTool(peek.ToolName) && targetAbs != "" {
-			dispPath := clientHookDisplayPath(targetAbs, cc.TargetRelPath)
-			config.RecordClientTurnBaseline(dataDir, effSID, targetScope, targetAbs, dispPath)
-			cc.RemoteManagedEdit = true
-		} else if !domain.IsFileEditTool(peek.ToolName) {
+		if domain.IsFileEditTool(peek.ToolName) {
+			if targetAbs != "" {
+				dispPath := clientHookDisplayPath(targetAbs, cc.TargetRelPath)
+				config.RecordClientTurnBaseline(dataDir, effSID, targetScope, targetAbs, dispPath)
+				for i := 1; i < len(peek.TargetPaths); i++ {
+					extraP := peek.TargetPaths[i]
+					if !filepath.IsAbs(extraP) {
+						if base := domain.FirstNonEmpty(cwd, targetRoot, targetRepo); base != "" {
+							extraP = filepath.Join(base, extraP)
+						}
+					}
+					extraAbs := filepath.Clean(extraP)
+					extraSc := targetScope
+					extraRoot := targetRoot
+					if sc, root := resolveClientScopeAndRoot(ctx, filepath.Dir(extraAbs)); sc != "" {
+						extraSc = sc
+						if root != "" {
+							extraRoot = root
+						} else {
+							extraRoot = filepath.Dir(extraAbs)
+						}
+					}
+					extraForce := len(cc.CanonicalScopes) > 1 || extraSc != primaryScope
+					extraDisp := clientHookDisplayPath(extraAbs, domain.FormatScopedRelPath(extraAbs, extraRoot, cwd, extraForce))
+					config.RecordClientTurnBaseline(dataDir, effSID, extraSc, extraAbs, extraDisp)
+				}
+				cc.RemoteManagedEdit = true
+			}
+			if targetRepo != "" && (targetAbs == "" || domain.IsMultiFileRefactorTool(peek.ToolName, peek.ToolInput)) {
+				if dirtyRels, err := git.DirtyPaths(ctx, targetRepo); err == nil {
+					forcePfx := len(cc.CanonicalScopes) > 1 || targetScope != primaryScope
+					for _, rel := range dirtyRels {
+						dAbs := filepath.Clean(filepath.Join(targetRepo, filepath.FromSlash(rel)))
+						dDisp := clientHookDisplayPath(dAbs, domain.FormatScopedRelPath(dAbs, targetRepo, cwd, forcePfx))
+						config.RecordClientTurnBaseline(dataDir, effSID, targetScope, dAbs, dDisp)
+					}
+				}
+				config.RecordClientRepoWatch(dataDir, effSID, targetScope, targetRepo)
+				cc.RemoteManagedEdit = true
+			}
+		} else {
 			cc.TranscriptAssistantTail = config.ReadTranscriptAssistantTail(peek.TranscriptPath)
 		}
 	case domain.HookPhaseStop:
+		for _, wr := range config.ListClientWatchedRepos(dataDir, effSID) {
+			wSc, wRepo := wr[0], wr[1]
+			dirtyRels, err := git.DirtyPaths(ctx, wRepo)
+			if err != nil {
+				continue
+			}
+			forcePfx := len(cc.CanonicalScopes) > 1 || wSc != primaryScope
+			for _, rel := range dirtyRels {
+				dAbs := filepath.Clean(filepath.Join(wRepo, filepath.FromSlash(rel)))
+				dDisp := clientHookDisplayPath(dAbs, domain.FormatScopedRelPath(dAbs, wRepo, cwd, forcePfx))
+				blob, existed, _ := git.ReadBlobAtRef(ctx, wRepo, "HEAD", rel)
+				ex := 0
+				content := ""
+				if existed {
+					if len(blob) > 128*1024 || !utf8.Valid(blob) || bytes.IndexByte(blob, 0) >= 0 {
+						ex = -1
+					} else {
+						ex = 1
+						content = string(blob)
+					}
+				}
+				config.SeedClientExplicitBaseline(dataDir, effSID, wSc, dAbs, dDisp, ex, content)
+			}
+		}
 		cc.DiffSections = config.ConsumeClientTurnDiffs(dataDir, effSID, false)
 		cc.RemoteManagedEdit = len(cc.DiffSections) > 0
 		if cc.RemoteManagedEdit {

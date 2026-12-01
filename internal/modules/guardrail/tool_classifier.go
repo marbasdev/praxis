@@ -145,14 +145,12 @@ func extractPlanFromEvent(ev NormalizedHookEvent) string {
 	if isGuardrailExemptTool(tName) {
 		return ""
 	}
+	if ev.IsMCP && !domain.IsFileEditTool(tName) {
+		return ""
+	}
 	in := ev.ToolInput
 	if len(in) == 0 {
 		return ""
-	}
-	if strings.EqualFold(tName, "call_mcp_tool") {
-		if subTool, ok := in["ToolName"].(string); ok && isGuardrailExemptTool(subTool) {
-			return ""
-		}
 	}
 	for _, ck := range []string{"command", "CommandLine"} {
 		if v, ok := in[ck]; ok {

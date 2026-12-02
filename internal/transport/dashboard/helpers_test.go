@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +13,18 @@ import (
 	"praxis/internal/modules/guardrail"
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
+	"praxis/internal/testkit"
 	thttp "praxis/internal/transport/http"
 )
+
+func newDashEval() *testkit.FullStubEval {
+	return &testkit.FullStubEval{
+		StubEval: testkit.StubEval{
+			EvalName: "noop",
+			Decision: testkit.InsertDecision("architecture", "invariant"),
+		},
+	}
+}
 
 func newTestDeps(t *testing.T, dbPath string, eval domain.Evaluator, modelsDir string, hooks thttp.DashboardHooks) Deps {
 	t.Helper()
@@ -43,60 +52,6 @@ func newTestDeps(t *testing.T, dbPath string, eval domain.Evaluator, modelsDir s
 	}
 }
 
-type noopEval struct{}
-
-func (noopEval) Name() string { return "noop" }
-func (noopEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9}
-	}
-	return out, nil
-}
-func (noopEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{
-		Category:          "architecture",
-		Tier:              "invariant",
-		IsPermanent:       0.95,
-		IsGlobalInvariant: 0.92,
-		Action:            "INSERT",
-		Confidence:        0.95,
-	}, nil
-}
-func (noopEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-func (noopEval) SynthesizeConsolidation(_ context.Context, _ string, _ string, facts []domain.Fact) (string, error) {
-	if len(facts) > 0 {
-		return facts[0].Content, nil
-	}
-	return "", nil
-}
-func (noopEval) SuggestGuardrailRefinements(_ context.Context, _ string, items []domain.GuardrailRuleFriction) ([]domain.GuardrailRuleRefinement, error) {
-	out := make([]domain.GuardrailRuleRefinement, 0, len(items))
-	for _, it := range items {
-		out = append(out, domain.GuardrailRuleRefinement{
-			ID:              it.Rule.ID,
-			Scope:           it.Rule.Scope,
-			Category:        it.Rule.Category,
-			SubCategory:     it.Rule.SubCategory,
-			Pinned:          it.Rule.Pinned,
-			HitCount:        it.HitCount,
-			OriginalContent: it.Rule.Content,
-			RefinedContent:  it.Rule.Content + " — refined via dashboard",
-			Reason:          "clarify alternative",
-			SampleSnippets:  it.Snippets,
-		})
-	}
-	return out, nil
-}
-
-type noopMutEval struct{ noopEval }
-
-func (noopMutEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{Action: "INSERT", Category: "convention", IsPermanent: 0.9, Confidence: 0.9}, nil
-}
-
 func doHX(t *testing.T, method, targetURL string, form url.Values) (int, string) {
 	t.Helper()
 	var body io.Reader
@@ -120,14 +75,32 @@ func doHX(t *testing.T, method, targetURL string, form url.Values) (int, string)
 	return resp.StatusCode, string(b)
 }
 
-func loginSessionCookie(t *testing.T, h http.Handler, host, token string) *http.Cookie {
-	t.Helper()
-	form := url.Values{"token": {token}}.Encode()
-	req := httptest.NewRequest(http.MethodPost, "http://"+host+"/login", strings.NewReader(form))
+func doSessionReq(h http.Handler, method, host, path string, hx bool, form url.Values, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req := httptest.NewRequest(method, "http://"+host+path, body)
 	req.Host = host
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if hx {
+		req.Header.Set("HX-Request", "true")
+	}
+	for _, c := range cookies {
+		if c != nil {
+			req.AddCookie(c)
+		}
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func loginSessionCookie(t *testing.T, h http.Handler, host, token string) *http.Cookie {
+	t.Helper()
+	rec := doSessionReq(h, http.MethodPost, host, "/login", false, url.Values{"token": {token}})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /login expected 303, got %d (%s)", rec.Code, rec.Body.String())
 	}

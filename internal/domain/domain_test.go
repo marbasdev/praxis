@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestAgentSpecsAndHookParsing(t *testing.T) {
@@ -227,6 +228,61 @@ func TestAuthScopeSecurityAndDiffDomain(t *testing.T) {
 		wsDiff := "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-foo   bar\n+foo bar\n"
 		if _, wsOnly := CompactUnifiedDiffBody(wsDiff); !wsOnly {
 			t.Fatalf("expected CompactUnifiedDiffBody whitespaceOnly=true")
+		}
+		for _, tc := range []struct {
+			name    string
+			before  string
+			after   string
+			max     int
+			wantAll []string
+			forbid  []string
+		}{
+			{
+				name:    "single_hunk_omits_unchanged_edges",
+				before:  "var m = []string{\n\t\"AGENTS.md\", \"CONSTRAINTS.md\",\n\t\"go.mod\",\n}",
+				after:   "var m = []string{\n\t\"CONSTRAINTS.md\",\n\t\"go.mod\",\n}",
+				max:     2000,
+				wantAll: []string{`- 	"AGENTS.md", "CONSTRAINTS.md",`, `+ 	"CONSTRAINTS.md",`},
+				forbid:  []string{"var m", `"go.mod"`},
+			},
+			{
+				name:    "disjoint_hunks_omit_unchanged_middle",
+				before:  "package main\nfunc top() {\n\treturn\n}\nfunc mid() {\n\t// SENTINEL_MIDDLE\n}\nfunc bot() {\n\treturn\n}\n",
+				after:   "package main\nfunc top() {\n\tx := 1\n}\nfunc mid() {\n\t// SENTINEL_MIDDLE\n}\nfunc bot() {\n\ty := 2\n}\n",
+				max:     2000,
+				wantAll: []string{"+ \tx := 1", "+ \ty := 2", "\n...\n", "- \treturn"},
+				forbid:  []string{"SENTINEL_MIDDLE"},
+			},
+			{
+				name:    "pure_deletion",
+				before:  "keep1\nAGENTS.md\nkeep2",
+				after:   "keep1\nkeep2",
+				max:     2000,
+				wantAll: []string{"Removed:\nAGENTS.md"},
+				forbid:  []string{"keep1", "keep2"},
+			},
+			{
+				name:    "utf8_multibyte_truncation",
+				before:  "ctx\nAGENTS.md " + strings.Repeat("한글규칙문맥", 120),
+				after:   "ctx\nCONSTRAINTS.md 핵심규칙 " + strings.Repeat("가나다라마바사", 40),
+				max:     400,
+				wantAll: []string{"- AGENTS.md", "+ CONSTRAINTS.md"},
+			},
+		} {
+			got := FormatChangedLineHunks(tc.before, tc.after, tc.max)
+			if !utf8.ValidString(got) {
+				t.Fatalf("%s: invalid UTF-8 output: %q", tc.name, got)
+			}
+			for _, w := range tc.wantAll {
+				if !strings.Contains(got, w) {
+					t.Fatalf("%s: missing %q in:\n%s", tc.name, w, got)
+				}
+			}
+			for _, fb := range tc.forbid {
+				if strings.Contains(got, fb) {
+					t.Fatalf("%s: unexpected %q in:\n%s", tc.name, fb, got)
+				}
+			}
 		}
 		if err := ValidatePortConfig(18095, 18095); err == nil {
 			t.Fatalf("expected equal daemon/gguf ports to fail validation")

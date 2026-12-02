@@ -13,6 +13,7 @@ import (
 
 	"praxis/internal/domain"
 	"praxis/internal/infra/sqlite"
+	"praxis/internal/testkit"
 )
 
 func TestDynamicResolverAndPerFeatureRouting(t *testing.T) {
@@ -211,19 +212,6 @@ func TestFallbackEvaluatorInputTokenLimitPropagation(t *testing.T) {
 	}
 }
 
-type stubRouterEval struct{ name string }
-
-func (s stubRouterEval) Name() string { return s.name }
-func (stubRouterEval) ScoreRelevance(_ context.Context, _ string, _ []domain.Fact) ([]domain.ScoredFact, error) {
-	return nil, nil
-}
-func (stubRouterEval) EvaluateMutation(_ context.Context, _, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{}, nil
-}
-func (stubRouterEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-
 func TestRouterTelemetryAndReadiness(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "router.db")
 	db, err := sqlite.Open(dbPath)
@@ -233,14 +221,15 @@ func TestRouterTelemetryAndReadiness(t *testing.T) {
 	defer db.Close()
 
 	ctx := context.Background()
-	r := New(db, dbPath, stubRouterEval{name: "stub:v1"}, nil)
+	r := New(db, dbPath, &testkit.StubEval{EvalName: "stub:v1"}, nil)
 	if got := r.ProviderNameForTask(ctx, domain.TaskVerify); got != "stub:v1" {
 		t.Fatalf("ProviderNameForTask = %q", got)
 	}
 
-	r.RecordTelemetry(ctx, domain.TaskVerify, stubRouterEval{name: "gemini:flash"}, time.Now().Add(-20*time.Millisecond), 5, nil)
-	r.RecordTelemetry(ctx, domain.TaskVerify, stubRouterEval{name: "gemini:flash"}, time.Now().Add(-50*time.Millisecond), 5, context.DeadlineExceeded)
-	r.RecordTelemetry(ctx, domain.TaskRelevance, stubRouterEval{name: "gemini:flash"}, time.Now().Add(-15*time.Millisecond), 3, errors.New("upstream 500"))
+	flashStub := &testkit.StubEval{EvalName: "gemini:flash"}
+	r.RecordTelemetry(ctx, domain.TaskVerify, flashStub, time.Now().Add(-20*time.Millisecond), 5, nil)
+	r.RecordTelemetry(ctx, domain.TaskVerify, flashStub, time.Now().Add(-50*time.Millisecond), 5, context.DeadlineExceeded)
+	r.RecordTelemetry(ctx, domain.TaskRelevance, flashStub, time.Now().Add(-15*time.Millisecond), 3, errors.New("upstream 500"))
 
 	rep, err := r.SummarizeTelemetry(ctx, 24)
 	if err != nil {

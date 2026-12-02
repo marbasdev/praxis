@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,71 +12,22 @@ import (
 	"praxis/internal/domain"
 	"praxis/internal/infra/git"
 	"praxis/internal/modules/memory"
+	"praxis/internal/testkit"
 )
-
-type stubRuleEval struct{}
-
-func (stubRuleEval) Name() string { return "stub" }
-func (stubRuleEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.95}
-	}
-	return out, nil
-}
-func (stubRuleEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{
-		Category:    "convention",
-		Tier:        "rule",
-		Cardinality: "exclusive",
-		IsPermanent: 0.90,
-		Action:      "INSERT",
-		Confidence:  0.95,
-	}, nil
-}
-func (stubRuleEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-
-func runGitTest(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func initTestRepoWithOrigin(t *testing.T) (originDir, devADir, devBDir string) {
-	t.Helper()
-	tmp := t.TempDir()
-	originDir = filepath.Join(tmp, "origin.git")
-	devADir = filepath.Join(tmp, "repo-a")
-	devBDir = filepath.Join(tmp, "repo-b")
-
-	runGitTest(t, tmp, "init", "--bare", "--initial-branch=main", originDir)
-	runGitTest(t, tmp, "clone", originDir, devADir)
-	runGitTest(t, devADir, "config", "user.name", "Alice Dev")
-	runGitTest(t, devADir, "config", "user.email", "alice@example.com")
-	if err := os.WriteFile(filepath.Join(devADir, "README.md"), []byte("# Demo\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, devADir, "add", "README.md")
-	runGitTest(t, devADir, "commit", "-m", "initial")
-	runGitTest(t, devADir, "branch", "-M", "main")
-	runGitTest(t, devADir, "push", "-u", "origin", "main")
-
-	runGitTest(t, tmp, "clone", originDir, devBDir)
-	runGitTest(t, devBDir, "config", "user.name", "Bob Dev")
-	runGitTest(t, devBDir, "config", "user.email", "bob@example.com")
-	return originDir, devADir, devBDir
-}
 
 func openTestRulePackService(t *testing.T) (*memory.Service, *Service) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
-	mem, err := memory.Open(dbPath, stubRuleEval{})
+	mem, err := memory.Open(dbPath, &testkit.StubEval{
+		Decision: domain.MutationDecision{
+			Category:    "convention",
+			Tier:        "rule",
+			Cardinality: "exclusive",
+			IsPermanent: 0.90,
+			Action:      "INSERT",
+			Confidence:  0.95,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +36,7 @@ func openTestRulePackService(t *testing.T) (*memory.Service, *Service) {
 }
 
 func TestPublishProposal_IsolatedPushAndFeatureBranchSafety(t *testing.T) {
-	_, devADir, devBDir := initTestRepoWithOrigin(t)
+	_, devADir, devBDir := testkit.InitOriginAndTwoClones(t)
 	_, svcA := openTestRulePackService(t)
 	_, svcB := openTestRulePackService(t)
 	ctx := context.Background()
@@ -111,16 +61,16 @@ func TestPublishProposal_IsolatedPushAndFeatureBranchSafety(t *testing.T) {
 		t.Fatalf("expected git handle @Alice-Dev, got %q", resA.Rule.AddedBy)
 	}
 
-	runGitTest(t, devBDir, "checkout", "-b", "feature/wip")
+	testkit.RunGit(t, devBDir, "checkout", "-b", "feature/wip")
 	if err := os.WriteFile(filepath.Join(devBDir, "wip_commit.txt"), []byte("unpushed feature commit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGitTest(t, devBDir, "add", "wip_commit.txt")
-	runGitTest(t, devBDir, "commit", "-m", "feat: unpushed wip")
+	testkit.RunGit(t, devBDir, "add", "wip_commit.txt")
+	testkit.RunGit(t, devBDir, "commit", "-m", "feat: unpushed wip")
 	if err := os.WriteFile(filepath.Join(devBDir, "staged_code.txt"), []byte("staged but uncommitted\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGitTest(t, devBDir, "add", "staged_code.txt")
+	testkit.RunGit(t, devBDir, "add", "staged_code.txt")
 	if err := os.WriteFile(filepath.Join(devBDir, "README.md"), []byte("dirty working file\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -144,18 +94,18 @@ func TestPublishProposal_IsolatedPushAndFeatureBranchSafety(t *testing.T) {
 		t.Fatalf("expected isolated push to main without dirtying feature/wip, got %+v", resB)
 	}
 
-	statusOut := runGitTest(t, devBDir, "status", "--porcelain")
+	statusOut := testkit.RunGit(t, devBDir, "status", "--porcelain")
 	if !strings.Contains(statusOut, "staged_code.txt") || !strings.Contains(statusOut, "README.md") {
 		t.Fatalf("workspace git status polluted:\n%s", statusOut)
 	}
-	if diffStaged := runGitTest(t, devBDir, "diff", "--cached", "--name-only"); diffStaged != "staged_code.txt" {
+	if diffStaged := testkit.RunGit(t, devBDir, "diff", "--cached", "--name-only"); diffStaged != "staged_code.txt" {
 		t.Fatalf("expected staged_code.txt still staged in workspace index, got %q", diffStaged)
 	}
-	if branch := runGitTest(t, devBDir, "symbolic-ref", "--short", "HEAD"); branch != "feature/wip" {
+	if branch := testkit.RunGit(t, devBDir, "symbolic-ref", "--short", "HEAD"); branch != "feature/wip" {
 		t.Fatalf("expected Dev B still on feature/wip, got %s", branch)
 	}
 
-	runGitTest(t, devADir, "pull", "--ff-only", "origin", "main")
+	testkit.RunGit(t, devADir, "pull", "--ff-only", "origin", "main")
 	if _, err := os.Stat(filepath.Join(devADir, "staged_code.txt")); err == nil {
 		t.Fatal("staged code leaked into origin/main!")
 	}
@@ -174,7 +124,7 @@ func TestPublishProposal_IsolatedPushAndFeatureBranchSafety(t *testing.T) {
 }
 
 func TestPublishProposal_CASConflictAndProtectedBranchError(t *testing.T) {
-	_, devADir, devBDir := initTestRepoWithOrigin(t)
+	_, devADir, devBDir := testkit.InitOriginAndTwoClones(t)
 	_, svcA := openTestRulePackService(t)
 	_, svcB := openTestRulePackService(t)
 	ctx := context.Background()
@@ -238,7 +188,7 @@ func TestPublishProposal_CASConflictAndProtectedBranchError(t *testing.T) {
 }
 
 func TestSyncAndResolveConflict_ProtectedFromLocalDeleteAndParseError(t *testing.T) {
-	_, devADir, _ := initTestRepoWithOrigin(t)
+	_, devADir, _ := testkit.InitOriginAndTwoClones(t)
 	mem, svc := openTestRulePackService(t)
 	ctx := context.Background()
 
@@ -331,7 +281,7 @@ func TestSyncAndResolveConflict_ProtectedFromLocalDeleteAndParseError(t *testing
 }
 
 func TestPublishProposal_RetryOnPushConflictAndProtectedBranchError(t *testing.T) {
-	originDir, devADir, devBDir := initTestRepoWithOrigin(t)
+	originDir, devADir, devBDir := testkit.InitOriginAndTwoClones(t)
 	_, svcA := openTestRulePackService(t)
 	_, svcB := openTestRulePackService(t)
 	ctx := context.Background()
@@ -406,13 +356,13 @@ func TestPublishProposal_RetryOnPushConflictAndProtectedBranchError(t *testing.T
 	if err == nil || !errors.Is(err, git.ErrBranchProtected) {
 		t.Fatalf("expected git.ErrBranchProtected on protected branch without PR fallback, got err=%v", err)
 	}
-	if branches := strings.TrimSpace(runGitTest(t, devADir, "ls-remote", "--heads", "origin", "praxis/*")); branches != "" {
+	if branches := strings.TrimSpace(testkit.RunGit(t, devADir, "ls-remote", "--heads", "origin", "praxis/*")); branches != "" {
 		t.Fatalf("expected no fallback PR branch created on origin, got %q", branches)
 	}
 }
 
 func TestUpdateAndRemoveRuleRemote_IsolatedWorktreeAndCAS(t *testing.T) {
-	_, devADir, devBDir := initTestRepoWithOrigin(t)
+	_, devADir, devBDir := testkit.InitOriginAndTwoClones(t)
 	_, svcA := openTestRulePackService(t)
 	_, svcB := openTestRulePackService(t)
 	ctx := context.Background()
@@ -430,11 +380,11 @@ func TestUpdateAndRemoveRuleRemote_IsolatedWorktreeAndCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runGitTest(t, devBDir, "checkout", "-b", "feature/ui")
+	testkit.RunGit(t, devBDir, "checkout", "-b", "feature/ui")
 	if err := os.WriteFile(filepath.Join(devBDir, "ui.txt"), []byte("wip staged\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGitTest(t, devBDir, "add", "ui.txt")
+	testkit.RunGit(t, devBDir, "add", "ui.txt")
 
 	updRes, err := svcB.UpdateRule(ctx, UpdateInput{
 		Scope:     "project:repo",
@@ -452,7 +402,7 @@ func TestUpdateAndRemoveRuleRemote_IsolatedWorktreeAndCAS(t *testing.T) {
 	if updRes.Status != "updated" || updRes.BranchPushed != "main" || updRes.WorkspaceSynced {
 		t.Fatalf("unexpected UpdateRule result: %+v", updRes)
 	}
-	if branch := runGitTest(t, devBDir, "symbolic-ref", "--short", "HEAD"); branch != "feature/ui" {
+	if branch := testkit.RunGit(t, devBDir, "symbolic-ref", "--short", "HEAD"); branch != "feature/ui" {
 		t.Fatalf("expected feature/ui untouched, got %s", branch)
 	}
 
@@ -478,45 +428,11 @@ func TestUpdateAndRemoveRuleRemote_IsolatedWorktreeAndCAS(t *testing.T) {
 	}
 }
 
-type aiRuleEval struct {
-	stubRuleEval
-	mutateFn     func(scope, cand string, existing []domain.Fact) domain.MutationDecision
-	draftFn      func(scope, raw, cat, sub string, outline []domain.RuleOutlineEntry) domain.RulePlacementProposal
-	redundancyFn func(scope string, teamRules []domain.TeamRule, localFacts []domain.Fact) []domain.RuleDuplicateSuggestion
-}
-
-func (a *aiRuleEval) EvaluateMutation(_ context.Context, scope, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
-	if a.mutateFn != nil {
-		return a.mutateFn(scope, cand, existing), nil
-	}
-	return a.stubRuleEval.EvaluateMutation(context.Background(), scope, cand, existing)
-}
-
-func (a *aiRuleEval) DraftRulePackProposal(_ context.Context, scope, rawRuleText, sourceCat, sourceSub string, outline []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
-	if a.draftFn != nil {
-		return a.draftFn(scope, rawRuleText, sourceCat, sourceSub, outline), nil
-	}
-	cat := domain.NormalizeCategoryForScope(scope, sourceCat)
-	return domain.RulePlacementProposal{
-		RuleKey:  domain.ComputeRuleKey(cat, rawRuleText),
-		Category: cat,
-		Pinned:   true,
-		Title:    rawRuleText,
-	}, nil
-}
-
-func (a *aiRuleEval) FindRedundantLocalMemories(_ context.Context, scope string, teamRules []domain.TeamRule, localFacts []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
-	if a.redundancyFn != nil {
-		return a.redundancyFn(scope, teamRules, localFacts), nil
-	}
-	return nil, nil
-}
-
 func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
-	_, repoDir, _ := initTestRepoWithOrigin(t)
-	runGitTest(t, repoDir, "config", "user.name", "Alice Reviewer")
+	_, repoDir, _ := testkit.InitOriginAndTwoClones(t)
+	testkit.RunGit(t, repoDir, "config", "user.name", "Alice Reviewer")
 
-	ev := &aiRuleEval{}
+	ev := &testkit.FullStubEval{}
 	dbPath := filepath.Join(t.TempDir(), "mem.db")
 	memSvc, err := memory.Open(dbPath, ev)
 	if err != nil {
@@ -530,8 +446,8 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 	ctx := context.Background()
 	memSvc.RememberRepoPath(ctx, "project:teamapp", repoDir)
 
-	ev.mutateFn = func(_, _ string, _ []domain.Fact) domain.MutationDecision {
-		return domain.MutationDecision{Category: "workflow", Tier: "rule", Cardinality: "additive", IsPermanent: 0.9, Action: "INSERT", Confidence: 0.95}
+	ev.MutateFn = func(_ context.Context, _, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
+		return domain.MutationDecision{Category: "workflow", Tier: "rule", Cardinality: "additive", IsPermanent: 0.9, Action: "INSERT", Confidence: 0.95}, nil
 	}
 	if _, err := memSvc.CommitMemoryFull(ctx, "Always run race detector before pushing PRs", "testing", "go", "", "project:teamapp"); err != nil {
 		t.Fatal(err)
@@ -552,12 +468,12 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ev.draftFn = func(scope, raw, cat, sub string, _ []domain.RuleOutlineEntry) domain.RulePlacementProposal {
+	ev.DraftFn = func(_ context.Context, _, raw, cat, sub string, _ []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
 		return domain.RulePlacementProposal{
 			Category:    cat,
 			SubCategory: sub,
 			Title:       raw,
-		}
+		}, nil
 	}
 	prop, src, err := rpSvc.PromoteLocalMemory(ctx, testFact.ID, "project:teamapp", repoDir)
 	if err != nil {
@@ -581,14 +497,14 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 	}
 	raceKey := pubRes.Rule.RuleKey
 
-	ev.draftFn = func(scope, raw, _, _ string, outline []domain.RuleOutlineEntry) domain.RulePlacementProposal {
+	ev.DraftFn = func(_ context.Context, _, _, _, _ string, outline []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
 		if len(outline) != 1 || outline[0].RuleKey != raceKey {
 			t.Fatalf("expected existing outline in DraftRulePackProposal, got %+v", outline)
 		}
 		return domain.RulePlacementProposal{
 			Category: "database",
 			Title:    "Use modernc.org/sqlite without CGO.",
-		}
+		}, nil
 	}
 	propDraft, err := rpSvc.DraftProposalFromText(ctx, "project:teamapp", repoDir, "Use modernc.org/sqlite without CGO.", "database", "sqlite")
 	if err != nil {
@@ -623,11 +539,11 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 	if err := os.WriteFile(DocPath(repoDir), updatedDocBytes, 0644); err != nil {
 		t.Fatal(err)
 	}
-	runGitTest(t, repoDir, "add", domain.RulePackRelPath)
-	runGitTest(t, repoDir, "commit", "-m", "teammate adds modernc rule")
-	runGitTest(t, repoDir, "push", "origin", "main")
+	testkit.RunGit(t, repoDir, "add", domain.RulePackRelPath)
+	testkit.RunGit(t, repoDir, "commit", "-m", "teammate adds modernc rule")
+	testkit.RunGit(t, repoDir, "push", "origin", "main")
 
-	ev.mutateFn = func(_, cand string, existing []domain.Fact) domain.MutationDecision {
+	ev.MutateFn = func(_ context.Context, _, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
 		if strings.Contains(cand, "modernc.org/sqlite") && len(existing) > 0 {
 			for _, f := range existing {
 				if f.ID == dbFact.ID || f.RuleKey == dbKey {
@@ -637,11 +553,11 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 						ConflictFactIDs: []int64{f.ID},
 						Cardinality:     "exclusive",
 						Confidence:      0.92,
-					}
+					}, nil
 				}
 			}
 		}
-		return domain.MutationDecision{Action: "INSERT", Confidence: 0.9}
+		return domain.MutationDecision{Action: "INSERT", Confidence: 0.9}, nil
 	}
 
 	syncSt, conflictBanner, err := rpSvc.SyncTurnAndScanConflicts(ctx, "project:teamapp", repoDir)
@@ -676,7 +592,7 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ev.redundancyFn = func(scope string, teamRules []domain.TeamRule, localFacts []domain.Fact) []domain.RuleDuplicateSuggestion {
+	ev.RedundancyFn = func(_ context.Context, _ string, _ []domain.TeamRule, _ []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
 		return []domain.RuleDuplicateSuggestion{
 			{
 				LocalMemoryID: testFact.ID,
@@ -697,7 +613,7 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 				TrimmedContent: "Local debug server listens on port 19090",
 				Reason:         "Retain unique local debug port",
 			},
-		}
+		}, nil
 	}
 
 	sugs, srcEngine, err := rpSvc.DetectRedundantLocalMemories(ctx, "project:teamapp")
@@ -726,9 +642,13 @@ func TestRulePackAIWorkflowConflictsDedupeAndSessionInvalidation(t *testing.T) {
 }
 
 func TestPromoteLocalMemoryServerModePrivateIsolation(t *testing.T) {
-	_, repoDir, _ := initTestRepoWithOrigin(t)
+	_, repoDir, _ := testkit.InitOriginAndTwoClones(t)
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
-	memSvc, err := memory.Open(dbPath, &aiRuleEval{})
+	memSvc, err := memory.Open(dbPath, &testkit.FullStubEval{
+		StubEval: testkit.StubEval{
+			Decision: domain.MutationDecision{Category: "convention", Tier: "rule", Cardinality: "exclusive", IsPermanent: 0.90, Action: "INSERT", Confidence: 0.95},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

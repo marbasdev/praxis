@@ -27,6 +27,7 @@ import (
 	"praxis/internal/modules/guardrail"
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
+	"praxis/internal/testkit"
 	"praxis/internal/transport/dashboard"
 	thttp "praxis/internal/transport/http"
 	tmcp "praxis/internal/transport/mcp"
@@ -159,30 +160,6 @@ func TestRunHookViaDaemonHTTP(t *testing.T) {
 	}
 }
 
-type cliTeamEval struct{}
-
-func (cliTeamEval) Name() string { return "cli-team-eval" }
-func (cliTeamEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9}
-	}
-	return out, nil
-}
-func (cliTeamEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{Action: "INSERT", Category: "security", IsPermanent: 0.95, IsGlobalInvariant: 0.95, Confidence: 0.95}, nil
-}
-func (cliTeamEval) VerifyPlan(_ context.Context, plan string, rules []domain.Fact) ([]domain.PlanViolation, error) {
-	if strings.Contains(plan, "BAD_TEAM_TOKEN") && len(rules) > 0 {
-		return []domain.PlanViolation{{
-			Fact:        rules[0],
-			Probability: 0.95,
-			Confidence:  0.95,
-		}}, nil
-	}
-	return nil, nil
-}
-
 func captureStdout(t *testing.T, fn func() int) (int, string) {
 	t.Helper()
 	old := os.Stdout
@@ -239,7 +216,11 @@ func TestCLIUserConnectAndThinClientEndToEnd(t *testing.T) {
 		t.Fatalf("decode alice token issue failed: %v (%s)", err, aliceOut)
 	}
 
-	mem, err := memory.Open(srvDBPath, cliTeamEval{})
+	mem, err := memory.Open(srvDBPath, &testkit.StubEval{
+		EvalName:      "cli-team-eval",
+		Decision:      testkit.InsertDecision("security", "invariant"),
+		ViolateSubstr: "BAD_TEAM_TOKEN",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,15 +355,7 @@ func TestSingleBinaryInstallersAndEmbeddedMCPResource(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	binPath := filepath.Join(tmp, "praxis")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
-	buildCmd := exec.Command("go", "build", "-ldflags=-X main.version=1.5.0-test", "-o", binPath, "./cmd/praxis")
-	buildCmd.Dir = repoRoot
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build praxis failed: %v\n%s", err, string(out))
-	}
+	binPath := testkit.BuildBinary(t, repoRoot, "1.5.0-test")
 
 	verOut, err := exec.Command(binPath, "-version").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(verOut)) != "praxis 1.5.0-test" {
@@ -594,15 +567,8 @@ func TestPluginManifestsAndAutoUpdateBootstrapper(t *testing.T) {
 		return
 	}
 	tmp := t.TempDir()
-	bin100Path := filepath.Join(tmp, "praxis-1.0.0-bin")
-	bin110Path := filepath.Join(tmp, "praxis-1.1.0-bin")
-	for ver, outPath := range map[string]string{"1.0.0": bin100Path, "1.1.0": bin110Path} {
-		cmd := exec.Command("go", "build", "-ldflags=-X main.version="+ver, "-o", outPath, "./cmd/praxis")
-		cmd.Dir = repoRoot
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("build %s failed: %v\n%s", ver, err, string(out))
-		}
-	}
+	bin100Path := testkit.BuildBinary(t, repoRoot, "1.0.0")
+	bin110Path := testkit.BuildBinary(t, repoRoot, "1.1.0")
 
 	b100, err := os.ReadFile(bin100Path)
 	if err != nil {
@@ -761,7 +727,7 @@ func TestCLISwitchPushExportAndImportEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srvMem, err := memory.Open(srvDBPath, cliTeamEval{})
+	srvMem, err := memory.Open(srvDBPath, &testkit.StubEval{Decision: testkit.InsertDecision("security", "invariant")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -785,7 +751,7 @@ func TestCLISwitchPushExportAndImportEndToEnd(t *testing.T) {
 	defer srv.Close()
 
 	// Seed local Solo DB on the client machine with global + project memories.
-	locMem, err := memory.Open(cliDBPath, cliTeamEval{})
+	locMem, err := memory.Open(cliDBPath, &testkit.StubEval{Decision: testkit.InsertDecision("security", "invariant")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -964,10 +930,7 @@ func TestInstallAndUninstallCLI(t *testing.T) {
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("git", "init", repoDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v\n%s", err, string(out))
-	}
+	testkit.RunGit(t, repoDir, "init")
 	subDir := filepath.Join(repoDir, "cmd", "api")
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)

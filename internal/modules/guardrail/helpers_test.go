@@ -2,11 +2,14 @@ package guardrail
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"praxis/internal/domain"
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
+	"praxis/internal/testkit"
 )
 
 type testStack struct {
@@ -30,72 +33,14 @@ func newTestStack(t *testing.T, dbPath string, eval domain.Evaluator) *testStack
 	return &testStack{mem: mem, prog: prog, gr: gr}
 }
 
-type stubEval struct {
-	dec        domain.MutationDecision
-	violations []domain.PlanViolation
-}
-
-func (s *stubEval) Name() string { return "stub" }
-
-func (s *stubEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, 0, len(facts))
-	for _, f := range facts {
-		out = append(out, domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9})
+func (s *testStack) seedRepoRule(t *testing.T, eval *testkit.StubEval, rule, cat string) (string, string) {
+	t.Helper()
+	repo := t.TempDir()
+	scope := "project:" + strings.ToLower(filepath.Base(repo))
+	eval.SetDecision(testkit.InsertDecision(cat, "rule"))
+	if _, err := s.mem.CommitMemory(context.Background(), rule, cat, scope); err != nil {
+		t.Fatalf("seedRepoRule: %v", err)
 	}
-	return out, nil
-}
-
-func (s *stubEval) EvaluateMutation(_ context.Context, scope, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return s.dec, nil
-}
-
-func (s *stubEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return s.violations, nil
-}
-
-type progressSyncEval struct {
-	stubEval
-}
-
-func (p *progressSyncEval) SummarizeCommitProgress(_ context.Context, _ string, _ string, commits []domain.GitCommitBrief) ([]domain.CommitProgressItem, error) {
-	out := make([]domain.CommitProgressItem, 0, len(commits))
-	for _, c := range commits {
-		out = append(out, domain.CommitProgressItem{
-			SHA:         c.SHA,
-			Category:    "architecture",
-			SubCategory: "dashboard",
-			Summary:     "대시보드 진행상황 동기화 구현: " + c.Subject,
-		})
-	}
-	return out, nil
-}
-
-func (p *progressSyncEval) SuggestConsolidations(_ context.Context, _ string, facts []domain.Fact) ([]domain.ConsolidationProposal, error) {
-	if len(facts) < 2 {
-		return nil, nil
-	}
-	ids := []int64{facts[0].ID, facts[1].ID}
-	return []domain.ConsolidationProposal{
-		{
-			SourceIDs:     ids,
-			Category:      facts[0].Category,
-			MergedContent: "통합된 카테고리 규칙 요약",
-			Reason:        "동일 카테고리 중복 통합",
-		},
-	}, nil
-}
-
-func (p *progressSyncEval) SuggestTaxonomyRebalance(_ context.Context, _ string, facts []domain.Fact) ([]domain.TaxonomyRebalanceItem, error) {
-	var out []domain.TaxonomyRebalanceItem
-	for _, f := range facts {
-		if f.SubCategory == "" {
-			out = append(out, domain.TaxonomyRebalanceItem{
-				ID:             f.ID,
-				NewCategory:    f.Category,
-				NewSubCategory: "observability",
-				Reason:         "미분류 항목 의미 기반 세부 분류 배정",
-			})
-		}
-	}
-	return out, nil
+	eval.SetDecision(domain.MutationDecision{Action: "IGNORE"})
+	return repo, scope
 }

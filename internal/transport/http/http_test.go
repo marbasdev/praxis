@@ -15,6 +15,7 @@ import (
 	"praxis/internal/modules/guardrail"
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
+	"praxis/internal/testkit"
 	thttp "praxis/internal/transport/http"
 	transportmcp "praxis/internal/transport/mcp"
 )
@@ -109,23 +110,6 @@ func TestSecurityGuardsAndDaemonMux(t *testing.T) {
 	}
 }
 
-type noopEval struct{}
-
-func (noopEval) Name() string { return "noop" }
-func (noopEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9}
-	}
-	return out, nil
-}
-func (noopEval) EvaluateMutation(_ context.Context, _ string, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{Action: "INSERT", Category: "convention", IsPermanent: 0.9, Confidence: 0.9}, nil
-}
-func (noopEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-
 func TestIsAllowedOriginModes(t *testing.T) {
 	reqExt := httptest.NewRequest(http.MethodGet, "http://team.example.com:18095/", nil)
 	reqExt.Host = "team.example.com:18095"
@@ -167,7 +151,7 @@ func TestIsAllowedOriginModes(t *testing.T) {
 
 func TestDaemonMuxServerAuthAndAntiSpoofing(t *testing.T) {
 	ctx := context.Background()
-	mem, err := memory.Open(":memory:", noopEval{})
+	mem, err := memory.Open(":memory:", &testkit.StubEval{EvalName: "noop"})
 	if err != nil {
 		t.Fatalf("memory.Open: %v", err)
 	}

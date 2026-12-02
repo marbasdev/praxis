@@ -28,6 +28,7 @@ import (
 	"praxis/internal/modules/guardrail"
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
+	"praxis/internal/testkit"
 	"praxis/internal/transport/dashboard"
 	thttp "praxis/internal/transport/http"
 )
@@ -49,15 +50,7 @@ func TestUnifiedDaemonAutoSpawnHotRestartAndStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	binPath := filepath.Join(tmp, "praxis")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
-	buildCmd := exec.Command("go", "build", "-ldflags=-X main.version=1.5.0-daemon-test", "-o", binPath, "./cmd/praxis")
-	buildCmd.Dir = repoRoot
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build praxis failed: %v\n%s", err, string(out))
-	}
+	binPath := testkit.BuildBinary(t, repoRoot, "1.5.0-daemon-test")
 
 	addr := freeLoopbackAddr(t)
 	dbPath := filepath.Join(tmp, "data", "memories.db")
@@ -385,16 +378,7 @@ func TestDaemonPortChangeFallbackAndAutoDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	binName := "praxis-port-test"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binPath := filepath.Join(tmp, binName)
-	buildCmd := exec.Command("go", "build", "-ldflags", "-X main.version=1.5.0-port-test", "-o", binPath, "./cmd/praxis")
-	buildCmd.Dir = repoRoot
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build test binary: %v\n%s", err, string(out))
-	}
+	binPath := testkit.BuildBinary(t, repoRoot, "1.5.0-port-test")
 
 	dataDir := filepath.Join(tmp, "data")
 	dbPath := filepath.Join(dataDir, "memories.db")
@@ -680,41 +664,52 @@ func TestArchitectureBoundaries(t *testing.T) {
 		}
 
 		forbiddenFor := func(pkg string) []string {
+			base := []string{"praxis/internal/testkit"}
 			switch {
 			case pkg == "praxis/internal/domain":
 				return []string{"praxis/internal/"}
-			case pkg == "praxis/internal/infra/sqlite":
+			case pkg == "praxis/internal/testkit" || strings.HasPrefix(pkg, "praxis/internal/testkit/"):
 				return []string{
+					"praxis/internal/infra/sqlite",
+					"praxis/internal/infra/config",
+					"praxis/internal/infra/eventbus",
+					"praxis/internal/inference/",
+					"praxis/internal/modules/",
+					"praxis/internal/transport/",
+					"praxis/internal/app/",
+				}
+			case pkg == "praxis/internal/infra/sqlite":
+				return append(base,
 					"praxis/internal/infra/git",
 					"praxis/internal/inference/",
 					"praxis/internal/modules/",
 					"praxis/internal/transport/",
 					"praxis/internal/app/",
-				}
+				)
 			case strings.HasPrefix(pkg, "praxis/internal/infra/"):
-				return []string{
+				return append(base,
 					"praxis/internal/inference/",
 					"praxis/internal/modules/",
 					"praxis/internal/transport/",
 					"praxis/internal/app/",
-				}
+				)
 			case strings.HasPrefix(pkg, "praxis/internal/inference/"):
-				return []string{
+				return append(base,
 					"praxis/internal/modules/",
 					"praxis/internal/transport/",
 					"praxis/internal/app/",
-				}
+				)
 			case strings.HasPrefix(pkg, "praxis/internal/modules/"):
-				return []string{
+				return append(base,
 					"praxis/internal/transport/",
 					"praxis/internal/app/",
-				}
+				)
 			case strings.HasPrefix(pkg, "praxis/internal/transport/"):
-				return []string{
+				return append(base,
 					"praxis/internal/app/",
-				}
+				)
 			default:
-				return nil
+				return base
 			}
 		}
 
@@ -722,7 +717,7 @@ func TestArchitectureBoundaries(t *testing.T) {
 			forbidden := forbiddenFor(p.ImportPath)
 			for _, imp := range p.Imports {
 				for _, bad := range forbidden {
-					if imp == bad || strings.HasPrefix(imp, bad) {
+					if imp == bad || (strings.HasSuffix(bad, "/") && strings.HasPrefix(imp, bad)) || strings.HasPrefix(imp, bad+"/") {
 						t.Errorf("DAG violation: %s imports forbidden package %s", p.ImportPath, imp)
 					}
 				}

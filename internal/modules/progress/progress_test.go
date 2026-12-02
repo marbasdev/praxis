@@ -3,33 +3,19 @@ package progress
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"praxis/internal/domain"
 	"praxis/internal/modules/memory"
+	"praxis/internal/testkit"
 )
-
-type noopEval struct{}
-
-func (noopEval) Name() string { return "stub:noop" }
-func (noopEval) ScoreRelevance(_ context.Context, _ string, _ []domain.Fact) ([]domain.ScoredFact, error) {
-	return nil, nil
-}
-func (noopEval) EvaluateMutation(_ context.Context, _, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return domain.MutationDecision{IsPermanent: 0.95, Action: "INSERT", Category: "architecture", Confidence: 0.9}, nil
-}
-func (noopEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
 
 func openTestProgressService(t *testing.T) (*memory.Service, *Service) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "progress.db")
-	mem, err := memory.Open(dbPath, noopEval{})
+	mem, err := memory.Open(dbPath, &testkit.StubEval{EvalName: "stub:noop"})
 	if err != nil {
 		t.Fatalf("memory.Open: %v", err)
 	}
@@ -179,72 +165,12 @@ func TestProgressRetentionCleanupAndWatermarks(t *testing.T) {
 	}
 }
 
-type milestoneTestEval struct {
-	noopEval
-	milestoneCalls int
-}
-
-func (m *milestoneTestEval) SummarizeCommitProgress(_ context.Context, _ string, _ string, commits []domain.GitCommitBrief) ([]domain.CommitProgressItem, error) {
-	out := make([]domain.CommitProgressItem, 0, len(commits))
-	for _, c := range commits {
-		out = append(out, domain.CommitProgressItem{
-			SHA:      c.SHA,
-			Track:    "fallback",
-			Category: "architecture",
-			Summary:  "보완 정리: " + c.Subject,
-		})
-	}
-	return out, nil
-}
-
-func (m *milestoneTestEval) SummarizeCommitMilestones(_ context.Context, _ string, _ string, commits []domain.GitCommitBrief) ([]domain.GitMilestoneSummary, error) {
-	m.milestoneCalls++
-	if len(commits) < 2 {
-		return nil, nil
-	}
-	var grouped []string
-	for _, c := range commits[:len(commits)-1] {
-		grouped = append(grouped, c.SHA)
-	}
-	return []domain.GitMilestoneSummary{
-		{
-			Track:       "핵심 기능 통합",
-			Category:    "architecture",
-			SubCategory: "engine",
-			Date:        commits[len(commits)-2].Date,
-			Summary:     "인증·스토리지·대시보드 전반 기능 통합 정리",
-			CommitSHAs:  grouped,
-		},
-	}, nil
-}
-
-func initProgressGitRepo(t *testing.T) (string, func(args ...string) string) {
-	t.Helper()
-	repo := t.TempDir()
-	runGit := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	runGit("init")
-	runGit("config", "user.name", "Test")
-	runGit("config", "user.email", "test@example.com")
-	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o600)
-	runGit("add", "README.md")
-	runGit("commit", "-m", "chore: initial baseline")
-	return repo, runGit
-}
-
 func TestAutoSyncProgressCommitsRollsUpManyCommitsIntoMilestones(t *testing.T) {
 	mem, svc := openTestProgressService(t)
 	ctx := domain.WithAdminBypass(context.Background())
 
-	repo, runGit := initProgressGitRepo(t)
-	baseHead := runGit("rev-parse", "--short=12", "HEAD")
+	repo := testkit.InitGitRepo(t)
+	baseHead := testkit.RunGit(t, repo, "rev-parse", "--short=12", "HEAD")
 	scope := "project:manycommits"
 	svc.RememberRepoPath(ctx, scope, repo)
 	if err := mem.SetSyncedCommit(ctx, scope, baseHead); err != nil {
@@ -264,9 +190,7 @@ func TestAutoSyncProgressCommitsRollsUpManyCommitsIntoMilestones(t *testing.T) {
 		{"docs.md", "docs(api): document endpoints"},
 	}
 	for i, c := range commits {
-		_ = os.WriteFile(filepath.Join(repo, c.file), []byte(fmt.Sprintf("v%d\n", i)), 0o600)
-		runGit("add", c.file)
-		runGit("commit", "-m", c.msg)
+		testkit.WriteAndCommit(t, repo, c.file, fmt.Sprintf("v%d\n", i), c.msg)
 	}
 
 	if got := svc.AutoSyncProgressCommits(ctx, scope, repo); got != len(commits) {
@@ -302,7 +226,30 @@ func TestAutoSyncProgressCommitsRollsUpManyCommitsIntoMilestones(t *testing.T) {
 
 func TestSyncProjectProgressSynthesizesMilestonesWithAIAndCoversRemainder(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "milestone.db")
-	eval := &milestoneTestEval{}
+	milestoneCalls := 0
+	eval := &testkit.FullStubEval{
+		CommitsFn: func(_ context.Context, _, _ string, commits []domain.GitCommitBrief) ([]domain.CommitProgressItem, error) {
+			out := make([]domain.CommitProgressItem, 0, len(commits))
+			for _, c := range commits {
+				out = append(out, domain.CommitProgressItem{SHA: c.SHA, Track: "fallback", Category: "architecture", Summary: "보완 정리: " + c.Subject})
+			}
+			return out, nil
+		},
+		MilestonesFn: func(_ context.Context, _, _ string, commits []domain.GitCommitBrief) ([]domain.GitMilestoneSummary, error) {
+			milestoneCalls++
+			if len(commits) < 2 {
+				return nil, nil
+			}
+			grouped := make([]string, 0, len(commits)-1)
+			for _, c := range commits[:len(commits)-1] {
+				grouped = append(grouped, c.SHA)
+			}
+			return []domain.GitMilestoneSummary{{
+				Track: "핵심 기능 통합", Category: "architecture", SubCategory: "engine",
+				Date: commits[len(commits)-2].Date, Summary: "인증·스토리지·대시보드 전반 기능 통합 정리", CommitSHAs: grouped,
+			}}, nil
+		},
+	}
 	mem, err := memory.Open(dbPath, eval)
 	if err != nil {
 		t.Fatalf("memory.Open: %v", err)
@@ -311,8 +258,8 @@ func TestSyncProjectProgressSynthesizesMilestonesWithAIAndCoversRemainder(t *tes
 	svc := New(mem)
 	ctx := domain.WithAdminBypass(context.Background())
 
-	repo, runGit := initProgressGitRepo(t)
-	baseHead := runGit("rev-parse", "--short=12", "HEAD")
+	repo := testkit.InitGitRepo(t)
+	baseHead := testkit.RunGit(t, repo, "rev-parse", "--short=12", "HEAD")
 	scope := "project:aimilestone"
 	svc.RememberRepoPath(ctx, scope, repo)
 	if err := mem.SetSyncedCommit(ctx, scope, baseHead); err != nil {
@@ -320,18 +267,15 @@ func TestSyncProjectProgressSynthesizesMilestonesWithAIAndCoversRemainder(t *tes
 	}
 
 	for i := 1; i <= 5; i++ {
-		f := fmt.Sprintf("f%d.go", i)
-		_ = os.WriteFile(filepath.Join(repo, f), []byte(fmt.Sprintf("package app\n// %d\n", i)), 0o600)
-		runGit("add", f)
-		runGit("commit", "-m", fmt.Sprintf("feat(core): step %d", i))
+		testkit.WriteAndCommit(t, repo, fmt.Sprintf("f%d.go", i), fmt.Sprintf("package app\n// %d\n", i), fmt.Sprintf("feat(core): step %d", i))
 	}
 
 	res, err := svc.SyncProjectProgress(ctx, scope, repo, "ko")
 	if err != nil {
 		t.Fatalf("SyncProjectProgress: %v", err)
 	}
-	if eval.milestoneCalls != 1 || res.SyncedCommits != 5 {
-		t.Fatalf("expected 1 AI milestone synthesis call and 5 synced commits, got calls=%d res=%+v", eval.milestoneCalls, res)
+	if milestoneCalls != 1 || res.SyncedCommits != 5 {
+		t.Fatalf("expected 1 AI milestone synthesis call and 5 synced commits, got calls=%d res=%+v", milestoneCalls, res)
 	}
 	st := svc.InspectProgressSync(ctx, scope, repo)
 	if !st.InSync || len(st.PendingCommits) != 0 {

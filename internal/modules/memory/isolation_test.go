@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,67 +11,19 @@ import (
 
 	"praxis/internal/domain"
 	"praxis/internal/modules/memory"
+	"praxis/internal/testkit"
 )
-
-type distStubEval struct {
-	dec domain.MutationDecision
-}
-
-func (s *distStubEval) Name() string { return "dist-stub" }
-
-func (s *distStubEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, 0, len(facts))
-	for _, f := range facts {
-		out = append(out, domain.ScoredFact{Fact: f, Score: 4.5, Confidence: 0.9})
-	}
-	return out, nil
-}
-
-func (s *distStubEval) EvaluateMutation(_ context.Context, _, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	return s.dec, nil
-}
-
-func (s *distStubEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-
-func (s *distStubEval) SuggestConsolidations(_ context.Context, _ string, facts []domain.Fact) ([]domain.ConsolidationProposal, error) {
-	if len(facts) < 2 {
-		return nil, nil
-	}
-	return []domain.ConsolidationProposal{
-		{
-			SourceIDs:     []int64{facts[0].ID, facts[1].ID},
-			Category:      facts[0].Category,
-			MergedContent: "통합된 카테고리 규칙 요약",
-			Reason:        "동일 카테고리 중복 통합",
-		},
-	}, nil
-}
-
-func (s *distStubEval) SuggestTaxonomyRebalance(_ context.Context, _ string, facts []domain.Fact) ([]domain.TaxonomyRebalanceItem, error) {
-	var out []domain.TaxonomyRebalanceItem
-	for _, f := range facts {
-		if f.SubCategory == "" {
-			out = append(out, domain.TaxonomyRebalanceItem{
-				ID:             f.ID,
-				NewCategory:    f.Category,
-				NewSubCategory: "observability",
-				Reason:         "미분류 항목 의미 기반 세부 분류 배정",
-			})
-		}
-	}
-	return out, nil
-}
 
 func TestCategoryDistributionAndScopeStats(t *testing.T) {
 	ctx := context.Background()
-	eval := &distStubEval{
-		dec: domain.MutationDecision{
-			IsPermanent:       0.95,
-			IsGlobalInvariant: 0.90,
-			Action:            "INSERT",
-			Confidence:        0.93,
+	eval := &testkit.FullStubEval{
+		StubEval: testkit.StubEval{
+			Decision: domain.MutationDecision{
+				IsPermanent:       0.95,
+				IsGlobalInvariant: 0.90,
+				Action:            "INSERT",
+				Confidence:        0.93,
+			},
 		},
 	}
 
@@ -83,46 +33,39 @@ func TestCategoryDistributionAndScopeStats(t *testing.T) {
 	}
 	defer svc.Close()
 
-	for i := 1; i <= 6; i++ {
-		sub := "core"
-		if i == 5 {
-			sub = ""
-		} else if i == 6 {
-			sub = "api"
-		}
-		if _, err := svc.CommitMemoryFull(ctx, fmt.Sprintf("아키텍처 불변 설계 원칙 #%d", i), "architecture", sub, "", "project:dist"); err != nil {
-			t.Fatalf("CommitMemoryFull arch %d: %v", i, err)
-		}
+	seeds := []struct {
+		scope, cat, sub, content string
+		tomb                     bool
+	}{
+		{"project:dist", "architecture", "core", "아키텍처 불변 설계 원칙 #1", false},
+		{"project:dist", "architecture", "core", "아키텍처 불변 설계 원칙 #2", false},
+		{"project:dist", "architecture", "core", "아키텍처 불변 설계 원칙 #3", false},
+		{"project:dist", "architecture", "core", "아키텍처 불변 설계 원칙 #4", false},
+		{"project:dist", "architecture", "", "아키텍처 불변 설계 원칙 #5", false},
+		{"project:dist", "architecture", "api", "아키텍처 불변 설계 원칙 #6", false},
+		{"project:dist", "convention", "naming", "코드 작성 컨벤션 원칙 naming", false},
+		{"project:dist", "convention", "imports", "코드 작성 컨벤션 원칙 imports", false},
+		{"project:dist", "convention", "comments", "코드 작성 컨벤션 원칙 comments", false},
+		{"project:dist", "telemetry", "api", "텔레메트리 API 수집 불변 원칙", false},
+		{"project:dist", "testing", "unit", "단위 테스트 격리 불변 원칙 #1", true},
+		{"project:dist", "testing", "unit", "단위 테스트 격리 불변 원칙 #2", true},
+		{"project:dist", "testing", "unit", "단위 테스트 격리 불변 원칙 #3", true},
+		{"project:dist", "testing", "unit", "단위 테스트 격리 불변 원칙 #4", false},
+		{"project:other", "database", "schema", "타 프로젝트 스키마 불변 원칙 #1", false},
+		{"project:other", "database", "schema", "타 프로젝트 스키마 불변 원칙 #2", false},
 	}
-
-	for _, sub := range []string{"naming", "imports", "comments"} {
-		if _, err := svc.CommitMemoryFull(ctx, "코드 작성 컨벤션 원칙 "+sub, "convention", sub, "", "project:dist"); err != nil {
-			t.Fatalf("CommitMemoryFull convention/%s: %v", sub, err)
-		}
-	}
-
-	if _, err := svc.CommitMemoryFull(ctx, "텔레메트리 API 수집 불변 원칙", "telemetry", "api", "", "project:dist"); err != nil {
-		t.Fatalf("CommitMemoryFull telemetry/api: %v", err)
-	}
-
 	var tombIDs []int64
-	for i := 1; i <= 4; i++ {
-		if _, err := svc.CommitMemoryFull(ctx, fmt.Sprintf("단위 테스트 격리 불변 원칙 #%d", i), "testing", "unit", "", "project:dist"); err != nil {
-			t.Fatalf("CommitMemoryFull testing %d: %v", i, err)
+	for _, s := range seeds {
+		if _, err := svc.CommitMemoryFull(ctx, s.content, s.cat, s.sub, "", s.scope); err != nil {
+			t.Fatalf("CommitMemoryFull(%s/%s): %v", s.cat, s.sub, err)
 		}
-		if i <= 3 {
-			pg, _ := svc.QueryRecordsPage(ctx, domain.RecordQuery{Scope: "project:dist", State: "all", PageSize: 50})
+		if s.tomb {
+			pg, _ := svc.QueryRecordsPage(ctx, domain.RecordQuery{Scope: s.scope, State: "all", PageSize: 50})
 			tombIDs = append(tombIDs, pg.Records[0].ID)
 		}
 	}
 	if _, err := svc.ForgetMemories(domain.WithAdminBypass(ctx), tombIDs); err != nil {
 		t.Fatalf("ForgetMemories: %v", err)
-	}
-
-	for i := 1; i <= 2; i++ {
-		if _, err := svc.CommitMemoryFull(ctx, fmt.Sprintf("타 프로젝트 스키마 불변 원칙 #%d", i), "database", "schema", "", "project:other"); err != nil {
-			t.Fatalf("CommitMemoryFull other %d: %v", i, err)
-		}
 	}
 
 	distStats, err := svc.GetDashboardStatsForScope(ctx, "project:dist")
@@ -237,8 +180,8 @@ func TestCategoryDistributionAndScopeStats(t *testing.T) {
 
 func TestUpdateMemoryFullSessionInlineNotice(t *testing.T) {
 	ctx := context.Background()
-	eval := &distStubEval{
-		dec: domain.MutationDecision{
+	eval := &testkit.StubEval{
+		Decision: domain.MutationDecision{
 			Category:          "architecture",
 			IsPermanent:       0.95,
 			IsGlobalInvariant: 0.90,
@@ -289,8 +232,8 @@ func TestUpdateMemoryFullSessionInlineNotice(t *testing.T) {
 }
 
 func TestMultiAccountPersonalOwnershipAndAdminBypass(t *testing.T) {
-	eval := &distStubEval{
-		dec: domain.MutationDecision{
+	eval := &testkit.StubEval{
+		Decision: domain.MutationDecision{
 			Category:          "diet",
 			Tier:              "invariant",
 			IsPermanent:       0.95,
@@ -335,17 +278,14 @@ func TestMultiAccountPersonalOwnershipAndAdminBypass(t *testing.T) {
 }
 
 func TestAutoSyncRepoLargeCommitBatchBoundedExecution(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
 	ctx := context.Background()
-	eval := &distStubEval{
-		dec: domain.MutationDecision{
+	eval := &testkit.StubEval{
+		Decision: domain.MutationDecision{
 			Category:    "architecture",
-			Tier:        "transient",
-			IsPermanent: 0.20,
-			Action:      "IGNORE",
-			Confidence:  0.90,
+			Tier:        "rule",
+			IsPermanent: 0.92,
+			Action:      "INSERT",
+			Confidence:  0.93,
 		},
 	}
 	svc, err := memory.Open(":memory:", eval)
@@ -355,45 +295,15 @@ func TestAutoSyncRepoLargeCommitBatchBoundedExecution(t *testing.T) {
 	defer svc.Close()
 	svc.SetAutoGitSync(true)
 
-	repo := t.TempDir()
-	gitRun := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	writeAndCommit := func(rel, body, msg string) string {
-		t.Helper()
-		full := filepath.Join(repo, rel)
-		_ = os.MkdirAll(filepath.Dir(full), 0o755)
-		_ = os.WriteFile(full, []byte(body), 0o644)
-		gitRun("add", ".")
-		gitRun("commit", "-m", msg)
-		return gitRun("rev-parse", "--short=12", "HEAD")
-	}
-
-	gitRun("init")
-	gitRun("config", "user.email", "dev@example.com")
-	gitRun("config", "user.name", "Dev")
-
-	head0 := writeAndCommit("README.md", "# App\n", "chore: init")
+	repo := testkit.InitGitRepo(t)
+	head0 := testkit.RunGit(t, repo, "rev-parse", "--short=12", "HEAD")
 	scope := "project:" + strings.ToLower(filepath.Base(repo))
 	_ = svc.SetSyncedCommit(ctx, scope, head0)
 
-	eval.dec = domain.MutationDecision{
-		Category:    "architecture",
-		Tier:        "rule",
-		IsPermanent: 0.92,
-		Action:      "INSERT",
-		Confidence:  0.93,
-	}
-	_ = writeAndCommit("CONSTRAINTS.md", "# Constraints\n- All SQLite connections must enable WAL mode\n", "docs: add sqlite constraint")
+	_ = testkit.WriteAndCommit(t, repo, "CONSTRAINTS.md", "# Constraints\n- All SQLite connections must enable WAL mode\n", "docs: add sqlite constraint")
 	var latest string
 	for i := 1; i <= 7; i++ {
-		latest = writeAndCommit("main.go", fmt.Sprintf("package main // %d\n", i), fmt.Sprintf("chore: step %d", i))
+		latest = testkit.WriteAndCommit(t, repo, "main.go", fmt.Sprintf("package main // %d\n", i), fmt.Sprintf("chore: step %d", i))
 	}
 
 	msg := svc.AutoSyncRepo(ctx, "sess-batch", scope, repo, false)
@@ -421,7 +331,7 @@ func (p *stubExtraFactsProvider) LoadExtraFacts(_ context.Context, scopeA, scope
 
 func TestExtraFactsMergedReadOnlyAndSessionInvalidation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "mem.db")
-	ev := &stubEval{}
+	ev := &testkit.StubEval{}
 	svc, err := memory.Open(dbPath, ev)
 	if err != nil {
 		t.Fatalf("open memory service: %v", err)
@@ -485,15 +395,12 @@ func TestExtraFactsMergedReadOnlyAndSessionInvalidation(t *testing.T) {
 		t.Fatalf("expected invalidated team rule to re-deliver with updated content, got:\n%s", out3)
 	}
 
-	ev.dec = domain.MutationDecision{Action: "INSERT", Confidence: 0.9}
+	ev.SetDecision(domain.MutationDecision{Action: "INSERT", Confidence: 0.9})
 	_, err = svc.CommitMemoryFull(ctx, "Always use parameterized queries", "database", "", "", "project:app")
 	if err != nil {
 		t.Fatalf("CommitMemoryFull: %v", err)
 	}
-	ev.mu.Lock()
-	seenInMutation := append([]domain.Fact(nil), ev.lastFacts...)
-	ev.mu.Unlock()
-	for _, f := range seenInMutation {
+	for _, f := range ev.LastMutationFacts() {
 		if f.IsTeam() || f.ID >= 1000000000 {
 			t.Fatalf("CommitMemoryFull leaked team rule into mutation candidates: %+v", f)
 		}
@@ -531,8 +438,8 @@ func commitAndID(t *testing.T, ctx context.Context, svc *memory.Service, content
 
 func TestServerModeSharedToPersonalRestrictionAndUndoIsolation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "mem.db")
-	svc, err := memory.Open(dbPath, &stubEval{
-		dec: domain.MutationDecision{Action: "INSERT", Category: "architecture", IsPermanent: 0.95, Confidence: 0.95},
+	svc, err := memory.Open(dbPath, &testkit.StubEval{
+		Decision: domain.MutationDecision{Action: "INSERT", Category: "architecture", IsPermanent: 0.95, Confidence: 0.95},
 	})
 	if err != nil {
 		t.Fatalf("memory.Open: %v", err)

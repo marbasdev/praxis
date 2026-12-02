@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,54 +14,17 @@ import (
 	"praxis/internal/modules/memory"
 	"praxis/internal/modules/progress"
 	"praxis/internal/modules/rulepack"
+	"praxis/internal/testkit"
 )
-
-type stubMCPEval struct {
-	nextAction string
-}
-
-func (e stubMCPEval) Name() string { return "stub-mcp-eval" }
-
-func (e stubMCPEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	out := make([]domain.ScoredFact, len(facts))
-	for i, f := range facts {
-		out[i] = domain.ScoredFact{Fact: f, Score: 4.6, Confidence: 0.95}
-	}
-	return out, nil
-}
-
-func (e stubMCPEval) EvaluateMutation(_ context.Context, _, _ string, _ []domain.Fact) (domain.MutationDecision, error) {
-	act := e.nextAction
-	if act == "" {
-		act = "INSERT"
-	}
-	return domain.MutationDecision{
-		Category:          "architecture",
-		SubCategory:       "testing",
-		Tags:              []string{"rule"},
-		Tier:              "rule",
-		IsPermanent:       0.9,
-		IsGlobalInvariant: 0.92,
-		Action:            act,
-		Confidence:        0.95,
-	}, nil
-}
-
-func (e stubMCPEval) VerifyPlan(_ context.Context, proposedPlan string, rules []domain.Fact) ([]domain.PlanViolation, error) {
-	if !strings.Contains(strings.ToUpper(proposedPlan), "FORBIDDEN") {
-		return nil, nil
-	}
-	var out []domain.PlanViolation
-	for _, r := range rules {
-		out = append(out, domain.PlanViolation{Fact: r, Probability: 0.95, Confidence: 0.95})
-	}
-	return out, nil
-}
 
 func newMCPTestDeps(t *testing.T) (Deps, *ScopeResolver) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	mem, err := memory.Open(dbPath, stubMCPEval{})
+	mem, err := memory.Open(dbPath, &testkit.StubEval{
+		EvalName:      "stub-mcp-eval",
+		Decision:      testkit.InsertDecision("architecture", "invariant"),
+		ViolateSubstr: "FORBIDDEN",
+	})
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
@@ -358,76 +320,31 @@ func TestMCPToolHandlersRoundtrip(t *testing.T) {
 	if res, _ = progressFn(ctx, mcpReq(map[string]any{"action": "unknown"})); !res.IsError {
 		t.Fatalf("expected unknown progress action error")
 	}
-
-	if _, err := os.Stat(filepath.Join(t.TempDir(), "nonexistent")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected file state")
-	}
-}
-
-type stubMCPTeamEval struct {
-	stubMCPEval
-}
-
-func (s *stubMCPTeamEval) DraftRulePackProposal(_ context.Context, scope, rawRuleText, sourceCat, sourceSub string, _ []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
-	cat := sourceCat
-	if cat == "" {
-		cat = "workflow"
-	}
-	normCat := domain.NormalizeCategoryForScope(scope, cat)
-	return domain.RulePlacementProposal{
-		RuleKey:     domain.ComputeRuleKey(normCat, rawRuleText),
-		Category:    normCat,
-		SubCategory: sourceSub,
-		Pinned:      true,
-		Title:       rawRuleText,
-	}, nil
-}
-
-func (s *stubMCPTeamEval) FindRedundantLocalMemories(_ context.Context, _ string, teamRules []domain.TeamRule, localFacts []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
-	if len(teamRules) == 0 || len(localFacts) == 0 {
-		return nil, nil
-	}
-	return []domain.RuleDuplicateSuggestion{
-		{
-			LocalMemoryID:  localFacts[0].ID,
-			LocalCategory:  localFacts[0].Category,
-			LocalContent:   localFacts[0].Content,
-			TeamRuleKey:    teamRules[0].RuleKey,
-			TeamRuleTitle:  teamRules[0].Title,
-			Kind:           "partial_overlap",
-			TrimmedContent: "Keep local debug flag enabled",
-			Reason:         "Partial overlap with team rule",
-		},
-	}, nil
-}
-
-func runGitMCPTest(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-	}
 }
 
 func TestMCPTeamRulesToolWorkflow(t *testing.T) {
-	tmp := t.TempDir()
-	bareDir := filepath.Join(tmp, "origin.git")
-	runGitMCPTest(t, tmp, "init", "--bare", bareDir)
+	_, repoDir, _ := testkit.InitOriginAndTwoClones(t)
+	testkit.RunGit(t, repoDir, "config", "user.name", "Nick MCP")
 
-	repoDir := filepath.Join(tmp, "teamrepo")
-	runGitMCPTest(t, tmp, "clone", bareDir, repoDir)
-	runGitMCPTest(t, repoDir, "config", "user.name", "Nick MCP")
-	runGitMCPTest(t, repoDir, "config", "user.email", "nick@example.com")
-	runGitMCPTest(t, repoDir, "checkout", "-B", "main")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("ok\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runGitMCPTest(t, repoDir, "add", "README.md")
-	runGitMCPTest(t, repoDir, "commit", "-m", "init")
-	runGitMCPTest(t, repoDir, "push", "-u", "origin", "main")
-
-	dbPath := filepath.Join(tmp, "mcp_team.db")
-	mem, err := memory.Open(dbPath, &stubMCPTeamEval{})
+	dbPath := filepath.Join(t.TempDir(), "mcp_team.db")
+	mem, err := memory.Open(dbPath, &testkit.FullStubEval{
+		StubEval: testkit.StubEval{Decision: testkit.InsertDecision("architecture", "invariant")},
+		RedundancyFn: func(_ context.Context, _ string, teamRules []domain.TeamRule, localFacts []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
+			if len(teamRules) == 0 || len(localFacts) == 0 {
+				return nil, nil
+			}
+			return []domain.RuleDuplicateSuggestion{{
+				LocalMemoryID:  localFacts[0].ID,
+				LocalCategory:  localFacts[0].Category,
+				LocalContent:   localFacts[0].Content,
+				TeamRuleKey:    teamRules[0].RuleKey,
+				TeamRuleTitle:  teamRules[0].Title,
+				Kind:           "partial_overlap",
+				TrimmedContent: "Keep local debug flag enabled",
+				Reason:         "Partial overlap with team rule",
+			}}, nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("memory.Open: %v", err)
 	}

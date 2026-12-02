@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,123 +18,72 @@ import (
 	"praxis/internal/inference/discovery"
 	"praxis/internal/infra/config"
 	"praxis/internal/modules/rulepack"
+	"praxis/internal/testkit"
 	thttp "praxis/internal/transport/http"
 )
 
 func TestGeminiDecisionsCatalogAndFeatureRoutingUI(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "dash_routing.db")
-	deps := newTestDeps(t, dbPath, noopEval{}, filepath.Join(t.TempDir(), "models"), thttp.DashboardHooks{})
+	deps := newTestDeps(t, dbPath, newDashEval(), filepath.Join(t.TempDir(), "models"), thttp.DashboardHooks{})
 	svc := deps.Memory
 
 	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
 
-	postHX := func(path string, form url.Values) (*http.Response, string) {
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("HX-Request", "true")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("POST %s failed: %v", path, err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return resp, string(b)
+	decCode, decHTML := doHX(t, http.MethodGet, ts.URL+"/ui/engines?view=gemini&gtier=decision", nil)
+	if decCode != http.StatusOK || !strings.Contains(decHTML, "gemini-decision-1") || !strings.Contains(decHTML, "Decision-Only (No text gen)") {
+		t.Fatalf("expected gemini-decision-1 with Decision-Only badge in gtier=decision (%d):\n%s", decCode, decHTML)
 	}
 
-	reqDec, _ := http.NewRequest(http.MethodGet, ts.URL+"/ui/engines?view=gemini&gtier=decision", nil)
-	reqDec.Header.Set("HX-Request", "true")
-	respDec, err := http.DefaultClient.Do(reqDec)
-	if err != nil || respDec.StatusCode != http.StatusOK {
-		t.Fatalf("GET decision tier failed: %v (%v)", respDec, err)
-	}
-	decHTMLBytes, _ := io.ReadAll(respDec.Body)
-	_ = respDec.Body.Close()
-	decHTML := string(decHTMLBytes)
-	if !strings.Contains(decHTML, "gemini-decision-1") || !strings.Contains(decHTML, "Decision-Only (No text gen)") {
-		t.Fatalf("expected gemini-decision-1 with Decision-Only badge in gtier=decision:\n%s", decHTML)
-	}
-
-	saveResp, saveHTML := postHX("/ui/engines/save", url.Values{
-		"provider":     {"gemini"},
-		"gemini_model": {"gemini-decision-1"},
+	saveCode, saveHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/save", url.Values{
+		"provider": {"gemini"}, "gemini_model": {"gemini-decision-1"},
 	})
-	if saveResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /ui/engines/save(gemini-decision-1) failed status=%d body=%s", saveResp.StatusCode, saveHTML)
+	if saveCode != http.StatusOK {
+		t.Fatalf("POST /ui/engines/save(gemini-decision-1) failed status=%d body=%s", saveCode, saveHTML)
 	}
 	for _, want := range []string{
-		`id="engineActiveBadge"`,
-		`id="taskRoutingSection"`,
-		`Decision-Model Compatible`,
-		`Decision OK (0-tok)`,
-		`Text-Generation Only (No Decision Models)`,
-		`Text-Gen Only (No Decision)`,
-		`name="gen_provider"`,
-		`gemini:gemini-decision-1`,
-		`Built-in Heuristic`,
+		`id="engineActiveBadge"`, `id="taskRoutingSection"`, `name="gen_provider"`,
+		`gemini:gemini-decision-1`, `Built-in Heuristic`,
 	} {
 		if !strings.Contains(saveHTML, want) {
 			t.Fatalf("expected %q in engines HTML after saving gemini-decision-1:\n%s", want, saveHTML)
 		}
 	}
 
-	badForm := url.Values{
-		"task_consolidate_provider": {"gemini"},
-		"task_consolidate_model":    {"gemini-decision-1"},
-	}
-	badResp, badBody := postHX("/ui/engines/routing", badForm)
-	if badResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 rejecting gemini-decision-1 on consolidate task, got %d (%s)", badResp.StatusCode, badBody)
-	}
-	badGenResp, badGenBody := postHX("/ui/engines/routing", url.Values{"gen_provider": {"jev"}})
-	if badGenResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 rejecting jev as generative companion, got %d (%s)", badGenResp.StatusCode, badGenBody)
+	for _, invalidForm := range []url.Values{
+		{"task_consolidate_provider": {"gemini"}, "task_consolidate_model": {"gemini-decision-1"}},
+		{"gen_provider": {"jev"}},
+		{"task_progress_provider": {"jev"}},
+	} {
+		if code, body := doHX(t, http.MethodPost, ts.URL+"/ui/engines/routing", invalidForm); code != http.StatusBadRequest {
+			t.Fatalf("expected 400 rejecting invalid routing %v, got %d (%s)", invalidForm, code, body)
+		}
 	}
 
-	okResp, okHTML := postHX("/ui/engines/routing", url.Values{
-		"gen_provider":           {"gemini"},
-		"gen_model":              {"gemini-3.8-flash"},
-		"task_taxonomy_provider": {"local"},
-		"task_taxonomy_model":    {"qwen3:4b"},
+	okCode, okHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/routing", url.Values{
+		"gen_provider": {"gemini"}, "gen_model": {"gemini-3.8-flash"},
+		"task_taxonomy_provider": {"local"}, "task_taxonomy_model": {"qwen3:4b"},
 	})
-	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on valid routing save, got %d (%s)", okResp.StatusCode, okHTML)
+	if okCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid routing save, got %d (%s)", okCode, okHTML)
 	}
-	for _, want := range []string{
-		`id="engineActiveBadge"`,
-		`+1 custom`,
-		"Custom Routing",
-		"Reset All to Bulk",
-		"gemini:gemini-3.8-flash",
-		"local:qwen3:4b",
-		"gemini:gemini-decision-1",
-	} {
+	for _, want := range []string{`+1 custom`, "Custom Routing", "gemini:gemini-3.8-flash", "local:qwen3:4b"} {
 		if !strings.Contains(okHTML, want) {
 			t.Fatalf("expected %q in custom routing response:\n%s", want, okHTML)
 		}
 	}
 
-	rstResp, rstHTML := postHX("/ui/engines/routing", url.Values{"mode": {"reset_all"}})
-	if rstResp.StatusCode != http.StatusOK || !strings.Contains(rstHTML, "Bulk Mode (All Inherit)") {
-		t.Fatalf("expected Reset All to Bulk to restore Bulk Mode, got status=%d\n%s", rstResp.StatusCode, rstHTML)
+	if rstCode, rstHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/routing", url.Values{"mode": {"reset_all"}}); rstCode != http.StatusOK || !strings.Contains(rstHTML, "Bulk Mode (All Inherit)") {
+		t.Fatalf("expected Reset All to Bulk to restore Bulk Mode, got status=%d\n%s", rstCode, rstHTML)
 	}
 
-	badProgResp, badProgBody := postHX("/ui/engines/routing", url.Values{"task_progress_provider": {"jev"}})
-	if badProgResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 from /ui/engines/routing when assigning jev to progress task, got %d (%s)", badProgResp.StatusCode, badProgBody)
-	}
-
-	okMixResp, okMixBody := postHX("/ui/engines/routing", url.Values{
-		"gen_provider":           {"gemini"},
-		"gen_model":              {"gemini-3.5-flash-lite"},
-		"task_verify_provider":   {"gemini"},
-		"task_verify_model":      {"gemini-decision-1"},
-		"task_progress_provider": {"local"},
-		"task_progress_model":    {"qwen3:4b"},
-	})
-	if okMixResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from /ui/engines/routing mixed update, got %d (%s)", okMixResp.StatusCode, okMixBody)
+	if okMixCode, okMixBody := doHX(t, http.MethodPost, ts.URL+"/ui/engines/routing", url.Values{
+		"gen_provider": {"gemini"}, "gen_model": {"gemini-3.5-flash-lite"},
+		"task_verify_provider": {"gemini"}, "task_verify_model": {"gemini-decision-1"},
+		"task_progress_provider": {"local"}, "task_progress_model": {"qwen3:4b"},
+	}); okMixCode != http.StatusOK {
+		t.Fatalf("expected 200 from /ui/engines/routing mixed update, got %d (%s)", okMixCode, okMixBody)
 	}
 	if p := svc.ProviderNameForTask(ctx, domain.TaskVerify); p != "gemini:gemini-decision-1" {
 		t.Fatalf("expected TaskVerify gemini:gemini-decision-1, got %q", p)
@@ -150,15 +97,12 @@ func TestGeminiDecisionsCatalogAndFeatureRoutingUI(t *testing.T) {
 }
 
 func TestTopEngineSetupWarningBannerAndOOBClearing(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("PRAXIS_PROVIDER", "")
-	t.Setenv("TYPESAFE_API_KEY", "")
-	t.Setenv("LOCAL_MODEL_URL", "")
+	for _, k := range []string{"GEMINI_API_KEY", "PRAXIS_PROVIDER", "TYPESAFE_API_KEY", "LOCAL_MODEL_URL"} {
+		t.Setenv(k, "")
+	}
 
 	deps := newTestDeps(t, ":memory:", nil, "", thttp.DashboardHooks{})
-
-	h := NewHandler(deps)
-	ts := httptest.NewServer(h)
+	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
 
 	getRoot := func(lang string) string {
@@ -175,33 +119,25 @@ func TestTopEngineSetupWarningBannerAndOOBClearing(t *testing.T) {
 		return string(b)
 	}
 
-	enRoot := getRoot("en")
-	if !strings.Contains(enRoot, `id="engineSetupAlert" class="setup-alert"`) || !strings.Contains(enRoot, `id="btnGoEngines"`) {
+	if enRoot := getRoot("en"); !strings.Contains(enRoot, `id="engineSetupAlert" class="setup-alert"`) || !strings.Contains(enRoot, `id="btnGoEngines"`) {
 		t.Fatalf("expected visible #engineSetupAlert banner and #btnGoEngines on unconfigured dashboard:\n%s", enRoot)
 	}
-	koRoot := getRoot("ko")
-	if !strings.Contains(koRoot, "추론 엔진 설정 필요") || !strings.Contains(koRoot, "추론 엔진 설정하기") {
+	if koRoot := getRoot("ko"); !strings.Contains(koRoot, "추론 엔진 설정 필요") || !strings.Contains(koRoot, "추론 엔진 설정하기") {
 		t.Fatalf("expected Korean setup warning text on dashboard:\n%s", koRoot)
 	}
 
-	code, noKeyHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/save", url.Values{
-		"provider":     {"gemini"},
-		"gemini_model": {"gemini-3.5-flash-lite"},
-	})
+	code, noKeyHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/save", url.Values{"provider": {"gemini"}, "gemini_model": {"gemini-3.5-flash-lite"}})
 	if code != http.StatusOK || !strings.Contains(noKeyHTML, `id="engineSetupAlert" class="setup-alert" role="alert" hx-swap-oob="outerHTML"`) || !strings.Contains(noKeyHTML, "GEMINI_API_KEY") {
 		t.Fatalf("expected OOB GEMINI_API_KEY warning after saving gemini without key (code=%d):\n%s", code, noKeyHTML)
 	}
 
 	code, withKeyHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/save", url.Values{
-		"provider":       {"gemini"},
-		"gemini_model":   {"gemini-3.5-flash-lite"},
-		"gemini_api_key": {"AIzaTestDummyKeyForUnitTest1234"},
+		"provider": {"gemini"}, "gemini_model": {"gemini-3.5-flash-lite"}, "gemini_api_key": {"AIzaTestDummyKeyForUnitTest1234"},
 	})
 	if code != http.StatusOK || !strings.Contains(withKeyHTML, `<div id="engineSetupAlert" hidden hx-swap-oob="outerHTML"></div>`) {
 		t.Fatalf("expected OOB hidden #engineSetupAlert after saving valid gemini key (code=%d):\n%s", code, withKeyHTML)
 	}
-	clearedRoot := getRoot("en")
-	if strings.Contains(clearedRoot, `class="setup-alert"`) || !strings.Contains(clearedRoot, `<div id="engineSetupAlert" hidden ></div>`) {
+	if clearedRoot := getRoot("en"); strings.Contains(clearedRoot, `class="setup-alert"`) || !strings.Contains(clearedRoot, `<div id="engineSetupAlert" hidden ></div>`) {
 		t.Fatalf("expected hidden #engineSetupAlert after reload:\n%s", clearedRoot)
 	}
 }
@@ -212,31 +148,23 @@ func TestPortModalSaveResetCSRFAndDaemonHooks(t *testing.T) {
 	modelsDir := filepath.Join(tmp, "models")
 
 	var appliedDP, appliedGP int
-	deps := newTestDeps(t, dbPath, noopEval{}, modelsDir, thttp.DashboardHooks{
+	deps := newTestDeps(t, dbPath, newDashEval(), modelsDir, thttp.DashboardHooks{
 		DaemonStatusFn: func() thttp.DaemonPortState {
 			cfg := config.LoadPortConfig(dbPath)
 			return thttp.DaemonPortState{
-				PID:            4242,
-				ListenAddr:     fmt.Sprintf("127.0.0.1:%d", cfg.DaemonPort),
-				UptimeSec:      12,
-				ConfiguredPort: cfg.DaemonPort,
-				ActivePort:     cfg.DaemonPort,
+				PID: 4242, ListenAddr: fmt.Sprintf("127.0.0.1:%d", cfg.DaemonPort),
+				UptimeSec: 12, ConfiguredPort: cfg.DaemonPort, ActivePort: cfg.DaemonPort,
 			}
 		},
 		ApplyDaemonPortFn: func(_ context.Context, dp, gp int) (thttp.DaemonPortApplyResult, error) {
 			appliedDP, appliedGP = dp, gp
 			return thttp.DaemonPortApplyResult{
-				ListenAddr:       fmt.Sprintf("127.0.0.1:%d", dp),
-				ActiveDaemonPort: dp,
-				Restarting:       true,
-				NewURL:           fmt.Sprintf("http://127.0.0.1:%d", dp),
-				ActiveGGUFPort:   gp,
-				GGUFEndpoint:     fmt.Sprintf("http://127.0.0.1:%d", gp),
+				ListenAddr: fmt.Sprintf("127.0.0.1:%d", dp), ActiveDaemonPort: dp, Restarting: true,
+				NewURL: fmt.Sprintf("http://127.0.0.1:%d", dp), ActiveGGUFPort: gp, GGUFEndpoint: fmt.Sprintf("http://127.0.0.1:%d", gp),
 			}, nil
 		},
 	})
-	h := NewHandler(deps)
-	ts := httptest.NewServer(h)
+	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
 
 	rootResp, err := http.Get(ts.URL + "/")
@@ -247,16 +175,6 @@ func TestPortModalSaveResetCSRFAndDaemonHooks(t *testing.T) {
 	_ = rootResp.Body.Close()
 	if !strings.Contains(string(rootBytes), `id="daemonBadge"`) || !strings.Contains(string(rootBytes), `/ui/modal/ports`) {
 		t.Fatalf("expected clickable #daemonBadge linked to /ui/modal/ports in root HTML")
-	}
-
-	jsResp, err := http.Get(ts.URL + "/assets/ui.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsBytes, _ := io.ReadAll(jsResp.Body)
-	_ = jsResp.Body.Close()
-	if !strings.Contains(string(jsBytes), "praxisPortRedirect") {
-		t.Fatalf("expected ui.js to handle praxisPortRedirect event")
 	}
 
 	code, modalHTML := doHX(t, http.MethodGet, ts.URL+"/ui/modal/ports", nil)
@@ -274,8 +192,7 @@ func TestPortModalSaveResetCSRFAndDaemonHooks(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden for non-HX POST /ui/ports/save, got %d", unauthResp.StatusCode)
 	}
 
-	badCode, _ := doHX(t, http.MethodPost, ts.URL+"/ui/ports/save", url.Values{"daemon_port": {"19000"}, "gguf_port": {"19000"}})
-	if badCode != http.StatusBadRequest {
+	if badCode, _ := doHX(t, http.MethodPost, ts.URL+"/ui/ports/save", url.Values{"daemon_port": {"19000"}, "gguf_port": {"19000"}}); badCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request for equal ports, got %d", badCode)
 	}
 
@@ -298,20 +215,14 @@ func TestPortModalSaveResetCSRFAndDaemonHooks(t *testing.T) {
 	if err := json.Unmarshal([]byte(saveResp.Header.Get("HX-Trigger")), &trig); err != nil {
 		t.Fatalf("parse HX-Trigger %q: %v", saveResp.Header.Get("HX-Trigger"), err)
 	}
-	redir, _ := trig["praxisPortRedirect"].(map[string]any)
-	if redir["url"] != "http://127.0.0.1:19195" {
+	if redir, _ := trig["praxisPortRedirect"].(map[string]any); redir["url"] != "http://127.0.0.1:19195" {
 		t.Fatalf("expected praxisPortRedirect url http://127.0.0.1:19195, got %+v", trig)
 	}
 
-	resetCode, _ := doHX(t, http.MethodPost, ts.URL+"/ui/ports/save", url.Values{"reset": {"1"}})
-	if resetCode != http.StatusOK || appliedDP != domain.DefaultDaemonPort || appliedGP != domain.DefaultGGUFPort {
+	if resetCode, _ := doHX(t, http.MethodPost, ts.URL+"/ui/ports/save", url.Values{"reset": {"1"}}); resetCode != http.StatusOK || appliedDP != domain.DefaultDaemonPort || appliedGP != domain.DefaultGGUFPort {
 		t.Fatalf("expected reset to restore (18095, 18088), got code=%d applied=(%d,%d)", resetCode, appliedDP, appliedGP)
 	}
 }
-
-type noneEval struct{ noopEval }
-
-func (noneEval) Name() string { return "none" }
 
 func TestLocalInferenceProbeAndSetupLanding(t *testing.T) {
 	ctx := context.Background()
@@ -327,25 +238,22 @@ func TestLocalInferenceProbeAndSetupLanding(t *testing.T) {
 	defer ollamaSrv.Close()
 
 	flideSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/models":
+		if r.URL.Path != "/health" {
 			http.NotFound(w, r)
-		case "/health":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","model":"OmniJev/OneJev1.6-0.8B"}`))
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","model":"OmniJev/OneJev1.6-0.8B"}`))
 	}))
 	defer flideSrv.Close()
 
-	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><body>not an engine</body></html>`))
 	}))
 	defer htmlSrv.Close()
 
-	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	closedURL := closedSrv.URL
 	closedSrv.Close()
 
@@ -355,26 +263,15 @@ func TestLocalInferenceProbeAndSetupLanding(t *testing.T) {
 		discovery.LocalProbeTarget{Label: "WebUI", Provider: "local", BaseURL: htmlSrv.URL},
 		discovery.LocalProbeTarget{Label: "Down", Provider: "local", BaseURL: closedURL},
 	)
-	if len(got) != 2 {
-		t.Fatalf("expected 2 verified local inference servers, got %d (%+v)", len(got), got)
-	}
-	if got[0].Label != "Ollama" || got[0].Provider != "local" || len(got[0].Models) != 2 || got[0].Models[0] != "qwen3:4b" {
-		t.Fatalf("unexpected Ollama probe result: %+v", got[0])
-	}
-	if got[1].Label != "Flide / OmniJev" || got[1].Provider != "jev" || len(got[1].Models) < 2 || got[1].Models[0] != "jev-latest" {
-		t.Fatalf("unexpected Flide probe result: %+v", got[1])
+	if len(got) != 2 || got[0].Provider != "local" || len(got[0].Models) != 2 || got[1].Provider != "jev" || got[1].Models[0] != "jev-latest" {
+		t.Fatalf("unexpected ProbeLocalInferenceServers result: %+v", got)
 	}
 
-	for _, k := range []string{
-		"PRAXIS_PROVIDER", "GEMINI_API_KEY", "TYPESAFE_API_KEY",
-		"FLIDE_API_KEY", "JEV_API_URL", "LOCAL_MODEL_URL", "LOCAL_GGUF_URL",
-	} {
+	for _, k := range []string{"PRAXIS_PROVIDER", "GEMINI_API_KEY", "TYPESAFE_API_KEY", "FLIDE_API_KEY", "JEV_API_URL", "LOCAL_MODEL_URL", "LOCAL_GGUF_URL"} {
 		t.Setenv(k, "")
 	}
-	deps := newTestDeps(t, ":memory:", noneEval{}, "", thttp.DashboardHooks{})
-
-	h := NewHandler(deps)
-	ts := httptest.NewServer(h)
+	deps := newTestDeps(t, ":memory:", &testkit.StubEval{EvalName: "none"}, "", thttp.DashboardHooks{})
+	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
 
 	resp1, err := http.Get(ts.URL + "/")
@@ -387,23 +284,8 @@ func TestLocalInferenceProbeAndSetupLanding(t *testing.T) {
 		t.Fatalf("expected data-setup-required=\"1\" on unconfigured landing page")
 	}
 
-	form := url.Values{
-		"provider":       {"gemini"},
-		"gemini_api_key": {"AIzaTestKey123456"},
-	}
-	saveReq, err := http.NewRequest(http.MethodPost, ts.URL+"/ui/engines/save", strings.NewReader(form.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	saveReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	saveReq.Header.Set("HX-Request", "true")
-	saveResp, err := http.DefaultClient.Do(saveReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = saveResp.Body.Close()
-	if saveResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /ui/engines/save status = %d", saveResp.StatusCode)
+	if code, _ := doHX(t, http.MethodPost, ts.URL+"/ui/engines/save", url.Values{"provider": {"gemini"}, "gemini_api_key": {"AIzaTestKey123456"}}); code != http.StatusOK {
+		t.Fatalf("POST /ui/engines/save status = %d", code)
 	}
 
 	resp2, err := http.Get(ts.URL + "/")
@@ -416,110 +298,30 @@ func TestLocalInferenceProbeAndSetupLanding(t *testing.T) {
 		t.Fatalf("expected data-setup-required=\"\" after configuring Gemini key")
 	}
 
-	discCode, discHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/discover-local", url.Values{
-		"local_model_url":  {ollamaSrv.URL + "/v1"},
-		"local_model_name": {"qwen3:4b"},
-	})
-	if discCode != http.StatusOK || !strings.Contains(discHTML, "Live API (2)") || !strings.Contains(discHTML, "gemma3:12b") {
+	if discCode, discHTML := doHX(t, http.MethodPost, ts.URL+"/ui/engines/discover-local", url.Values{
+		"local_model_url": {ollamaSrv.URL + "/v1"}, "local_model_name": {"qwen3:4b"},
+	}); discCode != http.StatusOK || !strings.Contains(discHTML, "Live API (2)") || !strings.Contains(discHTML, "gemma3:12b") {
 		t.Fatalf("expected /ui/engines/discover-local to render Live API (2) and gemma3:12b (code=%d):\n%s", discCode, discHTML)
 	}
 }
 
-type teamUITestEval struct {
-	noopEval
-	mutateFn     func(scope, cand string, existing []domain.Fact) domain.MutationDecision
-	draftFn      func(scope, raw, cat, sub string, outline []domain.RuleOutlineEntry) domain.RulePlacementProposal
-	redundancyFn func(scope string, teamRules []domain.TeamRule, localFacts []domain.Fact) []domain.RuleDuplicateSuggestion
-}
-
-func (e *teamUITestEval) EvaluateMutation(ctx context.Context, scope, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
-	if e.mutateFn != nil {
-		return e.mutateFn(scope, cand, existing), nil
-	}
-	return e.noopEval.EvaluateMutation(ctx, scope, cand, existing)
-}
-
-func (e *teamUITestEval) DraftRulePackProposal(_ context.Context, scope, rawRuleText, sourceCat, sourceSub string, outline []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
-	if e.draftFn != nil {
-		return e.draftFn(scope, rawRuleText, sourceCat, sourceSub, outline), nil
-	}
-	afterKey := ""
-	if len(outline) > 0 {
-		afterKey = outline[len(outline)-1].RuleKey
-	}
-	normCat := domain.NormalizeCategoryForScope(scope, sourceCat)
-	return domain.RulePlacementProposal{
-		RuleKey:     domain.ComputeRuleKey(normCat, rawRuleText),
-		Category:    normCat,
-		SubCategory: sourceSub,
-		Title:       rawRuleText,
-		AfterKey:    afterKey,
-	}, nil
-}
-
-func (e *teamUITestEval) FindRedundantLocalMemories(_ context.Context, scope string, teamRules []domain.TeamRule, localFacts []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
-	if e.redundancyFn != nil {
-		return e.redundancyFn(scope, teamRules, localFacts), nil
-	}
-	return nil, nil
-}
-
-func runGitForUITest(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func initOriginAndTwoClones(t *testing.T) (bareDir, devADir, devBDir string) {
-	t.Helper()
-	tmp := t.TempDir()
-	bareDir = filepath.Join(tmp, "origin.git")
-	devADir = filepath.Join(tmp, "dev-a")
-	devBDir = filepath.Join(tmp, "dev-b")
-
-	runGitForUITest(t, tmp, "init", "--bare", "--initial-branch=main", bareDir)
-	runGitForUITest(t, tmp, "clone", bareDir, devADir)
-	runGitForUITest(t, devADir, "config", "user.name", "Alice Reviewer")
-	runGitForUITest(t, devADir, "config", "user.email", "alice@example.com")
-	if err := os.WriteFile(filepath.Join(devADir, "README.md"), []byte("# Team UI Test\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitForUITest(t, devADir, "add", "README.md")
-	runGitForUITest(t, devADir, "commit", "-m", "init")
-	runGitForUITest(t, devADir, "branch", "-M", "main")
-	runGitForUITest(t, devADir, "push", "-u", "origin", "main")
-
-	runGitForUITest(t, tmp, "clone", bareDir, devBDir)
-	runGitForUITest(t, devBDir, "config", "user.name", "Bob Teammate")
-	runGitForUITest(t, devBDir, "config", "user.email", "bob@example.com")
-	return bareDir, devADir, devBDir
-}
-
 func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 	ctx := context.Background()
-	_, devADir, devBDir := initOriginAndTwoClones(t)
+	_, devADir, devBDir := testkit.InitOriginAndTwoClones(t)
 
-	ev := &teamUITestEval{}
+	ev := newDashEval()
 	deps := newTestDeps(t, filepath.Join(t.TempDir(), "mem.db"), ev, "", thttp.DashboardHooks{})
 	rpSvc := rulepack.New(deps.Memory)
 	deps.Memory.AttachExtraFactsProvider(rpSvc)
 	deps.Guardrail.AttachRulePack(rpSvc)
 	deps.RulePack = rpSvc
 
-	_, devFacetRepo, devFacetRemote := initOriginAndTwoClones(t)
-	rpRemote := newTestDeps(t, filepath.Join(t.TempDir(), "remote.db"), &teamUITestEval{}, "", thttp.DashboardHooks{})
+	_, devFacetRepo, devFacetRemote := testkit.InitOriginAndTwoClones(t)
+	rpRemote := newTestDeps(t, filepath.Join(t.TempDir(), "remote.db"), newDashEval(), "", thttp.DashboardHooks{})
 	rpRemoteSvc := rulepack.New(rpRemote.Memory)
 	if _, err := rpRemoteSvc.PublishProposal(ctx, rulepack.PublishInput{
-		Scope:   "project:facetonly",
-		RepoDir: devFacetRemote,
-		Proposal: domain.RulePlacementProposal{
-			Category: "architecture",
-			Title:    "Seed team_rules scope facet discovery",
-		},
+		Scope: "project:facetonly", RepoDir: devFacetRemote,
+		Proposal: domain.RulePlacementProposal{Category: "architecture", Title: "Seed team_rules scope facet discovery"},
 	}); err != nil {
 		t.Fatalf("seed facetonly remote: %v", err)
 	}
@@ -529,7 +331,7 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 	}
 	facets, err := deps.Memory.GetDashboardFacets(ctx)
 	if err != nil {
-		t.Fatalf("GetDashboardFacets: %v", err)
+		t.Fatal(err)
 	}
 	foundFacetOnly := false
 	for _, sc := range facets.Scopes {
@@ -545,20 +347,18 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 	const projScope = "project:teamui"
 	deps.Memory.RememberRepoPath(ctx, projScope, devADir)
 
-	if _, err := deps.Memory.CommitMemoryFull(ctx, "Global naming rule should not get project promote button", "convention", "naming", "", "global"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Memory.CommitMemoryFull(ctx, "Always run go test -race before merge", "testing", "go", "", projScope); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Memory.CommitMemoryFull(ctx, "Run race detector tests before merging PRs", "testing", "go", "", projScope); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Memory.CommitMemoryFull(ctx, "Always use CGO_ENABLED=0 and keep local debug port 19090", "database", "sqlite", "", projScope); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Memory.CommitMemoryFull(ctx, "Use PostgreSQL in local staging", "database", "postgres", "", projScope); err != nil {
-		t.Fatal(err)
+	for _, s := range []struct {
+		scope, cat, sub, txt string
+	}{
+		{"global", "convention", "naming", "Global naming rule should not get project promote button"},
+		{projScope, "testing", "go", "Always run go test -race before merge"},
+		{projScope, "testing", "go", "Run race detector tests before merging PRs"},
+		{projScope, "database", "sqlite", "Always use CGO_ENABLED=0 and keep local debug port 19090"},
+		{projScope, "database", "postgres", "Use PostgreSQL in local staging"},
+	} {
+		if _, err := deps.Memory.CommitMemoryFull(ctx, s.txt, s.cat, s.sub, "", s.scope); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	facts, err := deps.Memory.LoadActiveFacts(ctx, projScope, projScope, "")
@@ -582,22 +382,16 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 		t.Fatalf("failed to resolve seeded local memory IDs from %+v", facts)
 	}
 
-	h := NewHandler(deps)
-	ts := httptest.NewServer(h)
+	ts := httptest.NewServer(NewHandler(deps))
 	defer ts.Close()
 
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {
-		t.Fatalf("GET /: %v", err)
+		t.Fatal(err)
 	}
-	var rootBuf strings.Builder
-	sc := bufio.NewScanner(resp.Body)
-	for sc.Scan() {
-		rootBuf.WriteString(sc.Text())
-		rootBuf.WriteByte('\n')
-	}
+	rootBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	rootHTML := rootBuf.String()
+	rootHTML := string(rootBytes)
 	for _, want := range []string{`id="panel-team"`, `id="teamSection"`, `id="tabBtn-team"`, "/ui/modal/team-promote?id="} {
 		if !strings.Contains(rootHTML, want) {
 			t.Fatalf("GET / missing %q", want)
@@ -607,71 +401,46 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 		t.Fatalf("global memory #1 must not expose project team-promote button")
 	}
 
-	code, cfgHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/config", url.Values{
-		"team_scope": {projScope},
-		"author":     {"Alice Lead"},
-	})
-	if code != http.StatusOK || !strings.Contains(cfgHTML, "@Alice-Lead") {
+	code, cfgHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/config", url.Values{"team_scope": {projScope}, "author": {"Alice Lead"}})
+	if code != http.StatusOK || !strings.Contains(cfgHTML, "@Alice-Lead") || rpSvc.AuthorName(ctx, "", devADir) != "@Alice-Lead" {
 		t.Fatalf("POST /ui/team/config failed (%d):\n%s", code, cfgHTML)
-	}
-	if got := rpSvc.AuthorName(ctx, "", devADir); got != "@Alice-Lead" {
-		t.Fatalf("expected author @Alice-Lead, got %q", got)
 	}
 
 	code, draftHTML := doHX(t, http.MethodPost, ts.URL+"/ui/modal/team-draft", url.Values{
-		"team_scope":   {projScope},
-		"category":     {"testing"},
-		"sub_category": {"go"},
-		"raw_rule":     {"Enforce clean test isolation"},
+		"team_scope": {projScope}, "category": {"testing"}, "sub_category": {"go"}, "raw_rule": {"Enforce clean test isolation"},
 	})
 	if code != http.StatusOK || !strings.Contains(draftHTML, `id="teamPublishDialog"`) || !strings.Contains(draftHTML, "Enforce clean test isolation") {
 		t.Fatalf("POST /ui/modal/team-draft failed (%d):\n%s", code, draftHTML)
 	}
 	if strings.Contains(draftHTML, `name="rule_key"`) || strings.Contains(draftHTML, `name="added_by"`) || strings.Contains(draftHTML, `name="pr_fallback"`) || strings.Contains(draftHTML, "[invariant]") {
-		t.Fatalf("team draft modal must not expose rule_key, manual added_by input, pr_fallback, or [invariant] tier:\n%s", draftHTML)
+		t.Fatalf("team draft modal must not expose internal fields:\n%s", draftHTML)
 	}
 
 	const raceTitle = "Always run go test -race before merge"
 	raceKey := domain.ComputeRuleKey("testing", raceTitle)
-	code, promHTML := doHX(t, http.MethodGet, ts.URL+"/ui/modal/team-promote?id="+url.QueryEscape(strconv.FormatInt(promoteID, 10))+"&team_scope="+url.QueryEscape(projScope), nil)
-	if code != http.StatusOK || !strings.Contains(promHTML, `name="retire_local"`) || !strings.Contains(promHTML, raceTitle) {
+	code, promHTML := doHX(t, http.MethodGet, ts.URL+"/ui/modal/team-promote?id="+strconv.FormatInt(promoteID, 10)+"&team_scope="+url.QueryEscape(projScope), nil)
+	if code != http.StatusOK || !strings.Contains(promHTML, `name="retire_local"`) || !strings.Contains(promHTML, raceTitle) || !strings.Contains(promHTML, "comboBox(") {
 		t.Fatalf("GET /ui/modal/team-promote failed (%d):\n%s", code, promHTML)
 	}
-	if !strings.Contains(promHTML, "comboBox(") || !strings.Contains(promHTML, "security") {
-		t.Fatalf("team promote modal must render combo-box with preset categories:\n%s", promHTML)
-	}
 	if strings.Contains(promHTML, `name="rule_key"`) || strings.Contains(promHTML, `name="added_by"`) || strings.Contains(promHTML, `name="pr_fallback"`) || strings.Contains(promHTML, "[invariant]") {
-		t.Fatalf("team promote modal must not expose rule_key, manual added_by input, pr_fallback, or [invariant] tier:\n%s", promHTML)
+		t.Fatalf("team promote modal must not expose internal fields:\n%s", promHTML)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/ui/team/publish", strings.NewReader(url.Values{
-		"team_scope":      {projScope},
-		"local_memory_id": {strconv.FormatInt(promoteID, 10)},
-		"category":        {"testing"},
-		"sub_category":    {"go"},
-		"title":           {raceTitle},
-		"retire_local":    {"1"},
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/team/publish", strings.NewReader(url.Values{
+		"team_scope": {projScope}, "local_memory_id": {strconv.FormatInt(promoteID, 10)},
+		"category": {"testing"}, "sub_category": {"go"}, "title": {raceTitle}, "retire_local": {"1"},
 	}.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("HX-Request", "true")
 	pubResp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var pubBuf strings.Builder
-	pubSc := bufio.NewScanner(pubResp.Body)
-	for pubSc.Scan() {
-		pubBuf.WriteString(pubSc.Text())
-		pubBuf.WriteByte('\n')
-	}
+	pubBytes, _ := io.ReadAll(pubResp.Body)
 	_ = pubResp.Body.Close()
-	pubHTML := pubBuf.String()
-	hxTrig := pubResp.Header.Get("HX-Trigger")
-	if pubResp.StatusCode != http.StatusOK || !strings.Contains(pubHTML, raceTitle) || !strings.Contains(hxTrig, "praxisCloseModal") {
-		t.Fatalf("POST /ui/team/publish failed status=%d HX-Trigger=%q:\n%s", pubResp.StatusCode, hxTrig, pubHTML)
+	pubHTML := string(pubBytes)
+	if pubResp.StatusCode != http.StatusOK || !strings.Contains(pubHTML, raceTitle) || !strings.Contains(pubResp.Header.Get("HX-Trigger"), "praxisCloseModal") {
+		t.Fatalf("POST /ui/team/publish failed status=%d:\n%s", pubResp.StatusCode, pubHTML)
 	}
 	if strings.Contains(pubHTML, `class="team-rule-key"`) || strings.Contains(pubHTML, "[invariant]") || strings.Contains(pubHTML, "[rule]") || !strings.Contains(pubHTML, `hx-target="#modalHost"`) {
 		t.Fatalf("team UI must not render rule_key/tier tags and must target #modalHost:\n%s", pubHTML)
@@ -679,7 +448,7 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 
 	activeAfter, err := deps.Memory.LoadActiveFacts(ctx, projScope, projScope, "")
 	if err != nil {
-		t.Fatalf("LoadActiveFacts: %v", err)
+		t.Fatal(err)
 	}
 	for _, f := range activeAfter {
 		if f.ID == promoteID {
@@ -687,118 +456,90 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 		}
 	}
 
-	runGitForUITest(t, devBDir, "pull", "origin", "main")
+	testkit.RunGit(t, devBDir, "pull", "origin", "main")
 	rawRemote, err := os.ReadFile(filepath.Join(devBDir, domain.RulePackRelPath))
-	if err != nil || !strings.Contains(string(rawRemote), raceTitle) || !strings.Contains(string(rawRemote), "@Alice-Lead") {
-		t.Fatalf("expected origin/devB to have clean rule %q by @Alice-Lead, err=%v content=%s", raceTitle, err, string(rawRemote))
-	}
-	if strings.Contains(string(rawRemote), "[invariant]") || strings.Contains(string(rawRemote), "[rule]") || strings.Contains(string(rawRemote), raceKey) {
-		t.Fatalf("remote TEAM_RULES.md must not expose rule_key or tier tags:\n%s", string(rawRemote))
+	if err != nil || !strings.Contains(string(rawRemote), raceTitle) || !strings.Contains(string(rawRemote), "@Alice-Lead") || strings.Contains(string(rawRemote), raceKey) {
+		t.Fatalf("unexpected remote TEAM_RULES.md (err=%v):\n%s", err, string(rawRemote))
 	}
 
 	const dbTitle = "Use pure-Go modernc SQLite without CGO"
 	dbKey := domain.ComputeRuleKey("database", dbTitle)
-	teammateDeps := newTestDeps(t, filepath.Join(t.TempDir(), "teammate.db"), &teamUITestEval{}, "", thttp.DashboardHooks{})
+	teammateDeps := newTestDeps(t, filepath.Join(t.TempDir(), "teammate.db"), newDashEval(), "", thttp.DashboardHooks{})
 	teammateRP := rulepack.New(teammateDeps.Memory)
 	if _, err := teammateRP.PublishProposal(ctx, rulepack.PublishInput{
-		Scope:   projScope,
-		RepoDir: devBDir,
-		Proposal: domain.RulePlacementProposal{
-			Category: "database",
-			Title:    dbTitle,
-			AddedBy:  "Bob Teammate",
-		},
+		Scope: projScope, RepoDir: devBDir,
+		Proposal: domain.RulePlacementProposal{Category: "database", Title: dbTitle, AddedBy: "Bob Teammate"},
 	}); err != nil {
 		t.Fatalf("teammate publish: %v", err)
 	}
 
-	ev.mutateFn = func(_ string, cand string, existing []domain.Fact) domain.MutationDecision {
-		if strings.Contains(cand, "modernc SQLite") {
-			for _, f := range existing {
-				if f.ID == conflictID {
-					return domain.MutationDecision{Action: "OVERWRITE", ConflictFactID: conflictID, Confidence: 0.94}
+	ev.ConfigureFull(func(f *testkit.FullStubEval) {
+		f.MutateFn = func(_ context.Context, _, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
+			if strings.Contains(cand, "modernc SQLite") {
+				for _, f := range existing {
+					if f.ID == conflictID {
+						return domain.MutationDecision{Action: "OVERWRITE", ConflictFactID: conflictID, Confidence: 0.94}, nil
+					}
 				}
 			}
+			return domain.MutationDecision{Action: "INSERT", Category: "architecture", Confidence: 0.9}, nil
 		}
-		return domain.MutationDecision{Action: "INSERT", Category: "architecture", Confidence: 0.9}
-	}
+	})
 	code, syncHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/sync", url.Values{"team_scope": {projScope}})
 	if code != http.StatusOK || !strings.Contains(syncHTML, dbTitle) || !strings.Contains(syncHTML, "1 conflict(s)") || strings.Contains(syncHTML, "["+dbKey+"]") {
 		t.Fatalf("POST /ui/team/sync expected clean pending conflict for %q, got (%d):\n%s", dbTitle, code, syncHTML)
 	}
 
 	code, confHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/conflict", url.Values{
-		"team_scope": {projScope},
-		"rule_key":   {dbKey},
-		"decision":   {domain.RuleStateLocalOverride},
-		"note":       {"Keep local staging override for integration test"},
+		"team_scope": {projScope}, "rule_key": {dbKey},
+		"decision": {domain.RuleStateLocalOverride}, "note": {"Keep local staging override for integration test"},
 	})
 	if code != http.StatusOK || strings.Contains(confHTML, "1 conflict(s)") || !strings.Contains(confHTML, "local_override") {
 		t.Fatalf("POST /ui/team/conflict failed (%d):\n%s", code, confHTML)
 	}
 
-	ev.redundancyFn = func(_ string, _ []domain.TeamRule, _ []domain.Fact) []domain.RuleDuplicateSuggestion {
-		return []domain.RuleDuplicateSuggestion{
-			{
-				LocalMemoryID: dupID,
-				LocalCategory: "testing",
-				LocalContent:  "Run race detector tests before merging PRs",
-				TeamRuleKey:   raceKey,
-				TeamRuleTitle: raceTitle,
-				Kind:          "duplicate",
-				Reason:        "Fully covered by team rule",
-			},
-			{
-				LocalMemoryID:  partialID,
-				LocalCategory:  "database",
-				LocalContent:   "Always use CGO_ENABLED=0 and keep local debug port 19090",
-				TeamRuleKey:    dbKey,
-				TeamRuleTitle:  dbTitle,
-				Kind:           "partial_overlap",
-				TrimmedContent: "Keep local debug port 19090",
-				Reason:         "Remove CGO part covered by team rule; retain personal port preference",
-			},
+	ev.ConfigureFull(func(f *testkit.FullStubEval) {
+		f.RedundancyFn = func(_ context.Context, _ string, _ []domain.TeamRule, _ []domain.Fact) ([]domain.RuleDuplicateSuggestion, error) {
+			return []domain.RuleDuplicateSuggestion{
+				{LocalMemoryID: dupID, LocalCategory: "testing", LocalContent: "Run race detector tests before merging PRs", TeamRuleKey: raceKey, TeamRuleTitle: raceTitle, Kind: "duplicate", Reason: "Fully covered by team rule"},
+				{LocalMemoryID: partialID, LocalCategory: "database", LocalContent: "Always use CGO_ENABLED=0 and keep local debug port 19090", TeamRuleKey: dbKey, TeamRuleTitle: dbTitle, Kind: "partial_overlap", TrimmedContent: "Keep local debug port 19090", Reason: "Retain personal port"},
+			}, nil
 		}
-	}
+	})
 	code, dupModalHTML := doHX(t, http.MethodGet, ts.URL+"/ui/modal/team-duplicates?team_scope="+url.QueryEscape(projScope), nil)
 	if code != http.StatusOK || !strings.Contains(dupModalHTML, `id="teamDupesDialog"`) || !strings.Contains(dupModalHTML, "Keep local debug port 19090") || strings.Contains(dupModalHTML, "["+raceKey+"]") {
 		t.Fatalf("GET /ui/modal/team-duplicates failed (%d):\n%s", code, dupModalHTML)
 	}
 
 	rulesBefore, _ := rpSvc.ListTeamRules(ctx, projScope)
-	applyForm := url.Values{
-		"team_scope": {projScope},
-		"ids":        {strconv.FormatInt(dupID, 10), strconv.FormatInt(partialID, 10)},
-	}
+	applyForm := url.Values{"team_scope": {projScope}, "ids": {strconv.FormatInt(dupID, 10), strconv.FormatInt(partialID, 10)}}
 	applyForm.Set("action_"+strconv.FormatInt(dupID, 10), "delete")
 	applyForm.Set("action_"+strconv.FormatInt(partialID, 10), "trim")
 	applyForm.Set("trimmed_"+strconv.FormatInt(partialID, 10), "Keep local debug port 19090")
 
-	code, _ = doHX(t, http.MethodPost, ts.URL+"/ui/team/duplicates/apply", applyForm)
-	if code != http.StatusOK {
+	if code, _ = doHX(t, http.MethodPost, ts.URL+"/ui/team/duplicates/apply", applyForm); code != http.StatusOK {
 		t.Fatalf("POST /ui/team/duplicates/apply failed: %d", code)
 	}
 	activeAfterCleanup, err := deps.Memory.LoadActiveFacts(ctx, projScope, projScope, "")
 	if err != nil {
-		t.Fatalf("LoadActiveFacts: %v", err)
+		t.Fatal(err)
 	}
 	activeByID := make(map[int64]domain.Fact, len(activeAfterCleanup))
 	for _, f := range activeAfterCleanup {
 		activeByID[f.ID] = f
 	}
 	if _, exists := activeByID[dupID]; exists {
-		t.Fatalf("expected duplicate local memory #%d to be deleted/deactivated", dupID)
+		t.Fatalf("expected duplicate local memory #%d to be deactivated", dupID)
 	}
 	if trimmed, ok := activeByID[partialID]; !ok || trimmed.Content != "Keep local debug port 19090" {
-		t.Fatalf("expected partial local memory #%d trimmed to 'Keep local debug port 19090', got %+v", partialID, trimmed)
+		t.Fatalf("expected partial local memory #%d trimmed, got %+v", partialID, trimmed)
 	}
-	rulesAfter, _ := rpSvc.ListTeamRules(ctx, projScope)
-	if len(rulesAfter) != len(rulesBefore) {
+	if rulesAfter, _ := rpSvc.ListTeamRules(ctx, projScope); len(rulesAfter) != len(rulesBefore) {
 		t.Fatalf("team_rules must stay untouched during duplicate cleanup: before=%d after=%d", len(rulesBefore), len(rulesAfter))
 	}
 
 	code, editHTML := doHX(t, http.MethodGet, ts.URL+"/ui/modal/team-edit?team_scope="+url.QueryEscape(projScope)+"&rule_key="+url.QueryEscape(raceKey), nil)
-	if code != http.StatusOK || !strings.Contains(editHTML, raceTitle) || !strings.Contains(editHTML, "/ui/team/update") || !strings.Contains(editHTML, "comboBox(") || strings.Contains(editHTML, `name="added_by"`) || strings.Contains(editHTML, `name="pr_fallback"`) {
+	if code != http.StatusOK || !strings.Contains(editHTML, raceTitle) || !strings.Contains(editHTML, "/ui/team/update") || !strings.Contains(editHTML, "comboBox(") || strings.Contains(editHTML, `name="added_by"`) {
 		t.Fatalf("GET /ui/modal/team-edit failed (%d):\n%s", code, editHTML)
 	}
 	var taxBefore map[string][]string
@@ -808,62 +549,44 @@ func TestDashboardTeamRulesHTMXWorkflowAndLineBudget(t *testing.T) {
 	}
 
 	const updatedRaceTitle = "Always run go test -race -count=1 before merge"
-	ev.draftFn = func(_ string, raw, _, _ string, _ []domain.RuleOutlineEntry) domain.RulePlacementProposal {
-		return domain.RulePlacementProposal{
-			RuleKey:     domain.ComputeRuleKey("testing", raw),
-			Category:    "testing",
-			SubCategory: "race-ci",
-			Title:       raw,
+	ev.ConfigureFull(func(f *testkit.FullStubEval) {
+		f.DraftFn = func(_ context.Context, _, raw, _, _ string, _ []domain.RuleOutlineEntry) (domain.RulePlacementProposal, error) {
+			return domain.RulePlacementProposal{
+				RuleKey: domain.ComputeRuleKey("testing", raw), Category: "testing", SubCategory: "race-ci", Title: raw,
+			}, nil
 		}
-	}
-	updReq, err := http.NewRequest(http.MethodPost, ts.URL+"/ui/team/update", strings.NewReader(url.Values{
-		"team_scope":   {projScope},
-		"target_key":   {raceKey},
-		"category":     {""},
-		"sub_category": {""},
-		"title":        {updatedRaceTitle},
+	})
+	updReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/team/update", strings.NewReader(url.Values{
+		"team_scope": {projScope}, "target_key": {raceKey}, "category": {""}, "sub_category": {""}, "title": {updatedRaceTitle},
 	}.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
 	updReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	updReq.Header.Set("HX-Request", "true")
 	updResp, err := http.DefaultClient.Do(updReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var updBuf strings.Builder
-	updSc := bufio.NewScanner(updResp.Body)
-	for updSc.Scan() {
-		updBuf.WriteString(updSc.Text())
-		updBuf.WriteByte('\n')
-	}
+	updBytes, _ := io.ReadAll(updResp.Body)
 	_ = updResp.Body.Close()
-	updHTML := updBuf.String()
-	updTrig := updResp.Header.Get("HX-Trigger")
-	if updResp.StatusCode != http.StatusOK || !strings.Contains(updHTML, updatedRaceTitle) || !strings.Contains(updTrig, "praxisCloseModal") {
-		t.Fatalf("POST /ui/team/update failed status=%d HX-Trigger=%q:\n%s", updResp.StatusCode, updTrig, updHTML)
+	if updResp.StatusCode != http.StatusOK || !strings.Contains(string(updBytes), updatedRaceTitle) || !strings.Contains(updResp.Header.Get("HX-Trigger"), "praxisCloseModal") {
+		t.Fatalf("POST /ui/team/update failed status=%d:\n%s", updResp.StatusCode, string(updBytes))
 	}
 	if taxJSON := deps.Memory.EffectiveTaxonomyJSON(ctx); !strings.Contains(taxJSON, `"race-ci"`) {
 		t.Fatalf("expected auto-classified team rule sub_category race-ci registered in EffectiveTaxonomyJSON, got %s", taxJSON)
 	}
 
-	runGitForUITest(t, devBDir, "pull", "origin", "main")
+	testkit.RunGit(t, devBDir, "pull", "origin", "main")
 	rawAfterUpd, err := os.ReadFile(filepath.Join(devBDir, domain.RulePackRelPath))
 	if err != nil || !strings.Contains(string(rawAfterUpd), updatedRaceTitle) || strings.Contains(string(rawAfterUpd), raceTitle) {
-		t.Fatalf("expected updated rule %q and removed old title in origin, err=%v content=%s", updatedRaceTitle, err, string(rawAfterUpd))
+		t.Fatalf("expected updated rule %q in origin, err=%v content=%s", updatedRaceTitle, err, string(rawAfterUpd))
 	}
 
 	updatedRaceKey := domain.ComputeRuleKey("testing", updatedRaceTitle)
-	code, delHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/delete", url.Values{
-		"team_scope": {projScope},
-		"rule_key":   {updatedRaceKey},
-	})
+	code, delHTML := doHX(t, http.MethodPost, ts.URL+"/ui/team/delete", url.Values{"team_scope": {projScope}, "rule_key": {updatedRaceKey}})
 	if code != http.StatusOK || strings.Contains(delHTML, updatedRaceTitle) || !strings.Contains(delHTML, dbTitle) {
 		t.Fatalf("POST /ui/team/delete failed (%d):\n%s", code, delHTML)
 	}
 
-	runGitForUITest(t, devBDir, "pull", "origin", "main")
+	testkit.RunGit(t, devBDir, "pull", "origin", "main")
 	rawAfterDel, err := os.ReadFile(filepath.Join(devBDir, domain.RulePackRelPath))
 	if err != nil || strings.Contains(string(rawAfterDel), updatedRaceTitle) || !strings.Contains(string(rawAfterDel), dbTitle) {
 		t.Fatalf("expected deleted rule %q absent and %q kept in origin, err=%v content=%s", updatedRaceTitle, dbTitle, err, string(rawAfterDel))

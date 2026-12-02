@@ -6,73 +6,40 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
 	"praxis/internal/domain"
 	"praxis/internal/inference/providers"
 	"praxis/internal/modules/memory"
+	"praxis/internal/testkit"
 )
-
-type stubEval struct {
-	mu         sync.Mutex
-	dec        domain.MutationDecision
-	lastScope  string
-	lastFacts  []domain.Fact
-	scored     []domain.ScoredFact
-	violations []domain.PlanViolation
-}
-
-func (s *stubEval) Name() string { return "stub" }
-func (s *stubEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	if s.scored != nil {
-		return s.scored, nil
-	}
-	var out []domain.ScoredFact
-	for _, f := range facts {
-		out = append(out, domain.ScoredFact{Fact: f, Score: 4.2, Confidence: 0.9})
-	}
-	return out, nil
-}
-func (s *stubEval) EvaluateMutation(_ context.Context, scope, _ string, existing []domain.Fact) (domain.MutationDecision, error) {
-	s.mu.Lock()
-	s.lastScope = scope
-	s.lastFacts = existing
-	dec := s.dec
-	s.mu.Unlock()
-	return dec, nil
-}
-func (s *stubEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return s.violations, nil
-}
 
 func TestServiceLifecycleAndUpgrades(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	eval.dec = domain.MutationDecision{IsPermanent: 0.4, Action: "INSERT", Confidence: 0.9}
+	eval.Decision = domain.MutationDecision{IsPermanent: 0.4, Action: "INSERT", Confidence: 0.9}
 	res, err := svc.CommitMemory(ctx, "temp debug log", "Arch")
 	if err != nil || !strings.HasPrefix(res, "SKIPPED") {
 		t.Fatalf("expected SKIPPED, got %q (%v)", res, err)
 	}
 
-	eval.dec = domain.MutationDecision{IsPermanent: 0.95, IsGlobalInvariant: 0.90, Action: "INSERT", Confidence: 0.92}
+	eval.Decision = domain.MutationDecision{IsPermanent: 0.95, IsGlobalInvariant: 0.90, Action: "INSERT", Confidence: 0.92}
 	res, err = svc.CommitMemory(ctx, "Never use CGO in Go builds", "Arch")
 	if err != nil || !strings.Contains(res, "COMMITTED") || !strings.Contains(res, "pinned=true") {
 		t.Fatalf("expected pinned COMMITTED, got %q (%v)", res, err)
 	}
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.90, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.85}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.90, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.85}
 	res, err = svc.CommitMemory(ctx, "Use JWT for auth", "")
 	if err != nil || !strings.Contains(res, "category=security") {
 		t.Fatalf("expected System 1 Choice category=security, got %q (%v)", res, err)
@@ -81,7 +48,7 @@ func TestServiceLifecycleAndUpgrades(t *testing.T) {
 
 	_, _ = svc.QuerySessionMemory(ctx, "sess-prior", "implement login endpoint", "", "", false)
 
-	eval.dec = domain.MutationDecision{
+	eval.Decision = domain.MutationDecision{
 		Category:        "security",
 		IsPermanent:     0.95,
 		Action:          "OVERWRITE",
@@ -105,7 +72,7 @@ func TestServiceLifecycleAndUpgrades(t *testing.T) {
 		t.Fatalf("expected clean latest output without Replaces in fresh session:\n%s", qOut)
 	}
 
-	eval.dec = domain.MutationDecision{
+	eval.Decision = domain.MutationDecision{
 		IsPermanent:     0.9,
 		Action:          "IGNORE",
 		ConflictFactIDs: []int64{4},
@@ -119,26 +86,26 @@ func TestServiceLifecycleAndUpgrades(t *testing.T) {
 
 func TestMultiProjectAndPersonalIsolation(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	eval.dec = domain.MutationDecision{Category: "convention", IsPermanent: 0.95, IsGlobalInvariant: 0.90, Action: "INSERT", Confidence: 0.93}
+	eval.Decision = domain.MutationDecision{Category: "convention", IsPermanent: 0.95, IsGlobalInvariant: 0.90, Action: "INSERT", Confidence: 0.93}
 	_, _ = svc.CommitMemory(ctx, "Always use Conventional Commits", "", "global")
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
 	_, _ = svc.CommitMemory(ctx, "Alpha uses session cookies", "", "alpha")
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
 	_, _ = svc.CommitMemory(ctx, "Beta uses stateless JWT", "", "project:beta")
-	if len(eval.lastFacts) != 0 {
-		t.Fatalf("expected 0 existing facts in isolated project:beta, got %d", len(eval.lastFacts))
+	if len(eval.LastMutationFacts()) != 0 {
+		t.Fatalf("expected 0 existing facts in isolated project:beta, got %d", len(eval.LastMutationFacts()))
 	}
 
-	eval.dec = domain.MutationDecision{Category: "health", IsPermanent: 0.96, IsGlobalInvariant: 0.92, Action: "INSERT", Confidence: 0.95}
+	eval.Decision = domain.MutationDecision{Category: "health", IsPermanent: 0.96, IsGlobalInvariant: 0.92, Action: "INSERT", Confidence: 0.95}
 	pRes, err := svc.CommitMemory(ctx, "갑각류 알레르기가 있음", "", "개인")
 	if err != nil || !strings.Contains(pRes, "scope=personal, category=health") {
 		t.Fatalf("expected personal/health commit, got %q (%v)", pRes, err)
@@ -160,17 +127,17 @@ func TestMultiProjectAndPersonalIsolation(t *testing.T) {
 
 func TestSessionDeltaDeduplication(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	eval.dec = domain.MutationDecision{Category: "architecture", IsPermanent: 0.95, IsGlobalInvariant: 0.92, Action: "INSERT", Confidence: 0.93}
+	eval.Decision = domain.MutationDecision{Category: "architecture", IsPermanent: 0.95, IsGlobalInvariant: 0.92, Action: "INSERT", Confidence: 0.93}
 	_, _ = svc.CommitMemory(ctx, "Never use CGO", "", "project:ssre")
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.92, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.91}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.92, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.91}
 	_, _ = svc.CommitMemory(ctx, "Use HttpOnly session cookies", "", "project:ssre")
 
 	t1, err := svc.QuerySessionMemory(ctx, "sess-1", "build login", "", "project:ssre", false)
@@ -183,7 +150,7 @@ func TestSessionDeltaDeduplication(t *testing.T) {
 		t.Fatalf("Turn 2 expected 1-line deduplicated summary, got:\n%s", t2)
 	}
 
-	eval.dec = domain.MutationDecision{Category: "database", IsPermanent: 0.94, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.92}
+	eval.Decision = domain.MutationDecision{Category: "database", IsPermanent: 0.94, IsGlobalInvariant: 0.20, Action: "INSERT", Confidence: 0.92}
 	_, _ = svc.CommitMemory(ctx, "Never run raw DDL in prod", "", "project:ssre")
 	t3, err := svc.QuerySessionMemory(ctx, "sess-1", "add user migration", "", "project:ssre", false)
 	if err != nil || !strings.Contains(t3, "Never run raw DDL in prod") || strings.Contains(t3, "Never use CGO") {
@@ -196,7 +163,8 @@ func TestSessionDeltaDeduplication(t *testing.T) {
 	}
 
 	t.Run("same_turn_task_caches_unmatched_candidates_across_preinvocation_steps", func(t *testing.T) {
-		probe := &chunkProbeEval{}
+		var scoredCount atomic.Int64
+		probe := newChunkProbeEval(&scoredCount)
 		relSvc, err := memory.Open(":memory:", probe)
 		if err != nil {
 			t.Fatal(err)
@@ -207,92 +175,73 @@ func TestSessionDeltaDeduplication(t *testing.T) {
 		_, _ = relSvc.CommitMemory(ctx, "필수규칙: 항상 트랜잭션 사용", "", "project:relcache")
 
 		out1, err := relSvc.QuerySessionMemory(ctx, "sess-rel", "결제 API 수정", "", "project:relcache", false)
-		if err != nil || !strings.Contains(out1, "필수규칙") || probe.batchCalls.Load() != 1 || probe.scoredCount.Load() != 2 {
-			t.Fatalf("step 1 unexpected result: calls=%d scored=%d out=%q err=%v", probe.batchCalls.Load(), probe.scoredCount.Load(), out1, err)
+		if err != nil || !strings.Contains(out1, "필수규칙") || probe.ScoreCalls() != 1 || scoredCount.Load() != 2 {
+			t.Fatalf("step 1 unexpected result: calls=%d scored=%d out=%q err=%v", probe.ScoreCalls(), scoredCount.Load(), out1, err)
 		}
 
-		// Repeat PreInvocation steps within the same turn (identical task) must skip re-scoring unmatched item #1.
 		for step := 2; step <= 4; step++ {
 			outRepeat, err := relSvc.QuerySessionMemory(ctx, "sess-rel", "결제 API 수정", "", "project:relcache", false)
 			if err != nil || !strings.HasPrefix(outRepeat, "No new memories") {
 				t.Fatalf("step %d expected No new memories, got %q (%v)", step, outRepeat, err)
 			}
-			if probe.batchCalls.Load() != 1 {
-				t.Fatalf("step %d expected 0 duplicate ScoreRelevance calls on unchanged task, got %d", step, probe.batchCalls.Load())
+			if probe.ScoreCalls() != 1 {
+				t.Fatalf("step %d expected 0 duplicate ScoreRelevance calls on unchanged task, got %d", step, probe.ScoreCalls())
 			}
 		}
 
-		// Committing a new fact mid-turn evaluates ONLY the newly added candidate (#3).
 		_, _ = relSvc.CommitMemory(ctx, "추가된 무관 메모", "", "project:relcache")
 		_, err = relSvc.QuerySessionMemory(ctx, "sess-rel", "결제 API 수정", "", "project:relcache", false)
-		if err != nil || probe.batchCalls.Load() != 2 || probe.scoredCount.Load() != 3 {
+		if err != nil || probe.ScoreCalls() != 2 || scoredCount.Load() != 3 {
 			t.Fatalf("expected mid-turn new fact to score only 1 delta item (calls=2, scored=3), got calls=%d scored=%d err=%v",
-				probe.batchCalls.Load(), probe.scoredCount.Load(), err)
+				probe.ScoreCalls(), scoredCount.Load(), err)
 		}
 
-		// A new user prompt in the next turn re-evaluates the 2 unsent candidates.
 		_, err = relSvc.QuerySessionMemory(ctx, "sess-rel", "배포 파이프라인 점검", "", "project:relcache", false)
-		if err != nil || probe.batchCalls.Load() != 3 || probe.scoredCount.Load() != 5 {
+		if err != nil || probe.ScoreCalls() != 3 || scoredCount.Load() != 5 {
 			t.Fatalf("expected new turn prompt to re-evaluate 2 unsent candidates (calls=3, scored=5), got calls=%d scored=%d err=%v",
-				probe.batchCalls.Load(), probe.scoredCount.Load(), err)
+				probe.ScoreCalls(), scoredCount.Load(), err)
 		}
 	})
 }
 
-type chunkProbeEval struct {
-	scoredCount atomic.Int64
-	batchCalls  atomic.Int64
-}
-
-func (c *chunkProbeEval) Name() string { return "probe" }
-func (c *chunkProbeEval) ScoreRelevance(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
-	c.batchCalls.Add(1)
-	c.scoredCount.Add(int64(len(facts)))
-	out := make([]domain.ScoredFact, 0, len(facts))
-	for _, f := range facts {
-		score := 1.0
-		if strings.Contains(f.Content, "갑각류") || strings.Contains(f.Content, "필수규칙") {
-			score = 4.8
-		}
-		out = append(out, domain.ScoredFact{Fact: f, Score: score, Confidence: 0.92})
-	}
-	return out, nil
-}
-func (c *chunkProbeEval) EvaluateMutation(_ context.Context, _ string, candidate string, existing []domain.Fact) (domain.MutationDecision, error) {
-	dec := domain.MutationDecision{
-		Category:    "health",
-		Tags:        []string{"medical"},
-		IsPermanent: 0.95,
-		Action:      "INSERT",
-		Confidence:  0.94,
-	}
-	if strings.Contains(candidate, "통합 무효화") {
-		var ids []int64
-		for _, f := range existing {
-			if f.ID == 1 || f.ID == 110 {
-				ids = append(ids, f.ID)
+func newChunkProbeEval(scoredCount *atomic.Int64) *testkit.StubEval {
+	return &testkit.StubEval{
+		EvalName: "probe",
+		ScoreFn: func(_ context.Context, _ string, facts []domain.Fact) ([]domain.ScoredFact, error) {
+			scoredCount.Add(int64(len(facts)))
+			out := make([]domain.ScoredFact, 0, len(facts))
+			for _, f := range facts {
+				score := 1.0
+				if strings.Contains(f.Content, "갑각류") || strings.Contains(f.Content, "필수규칙") {
+					score = 4.8
+				}
+				out = append(out, domain.ScoredFact{Fact: f, Score: score, Confidence: 0.92})
 			}
-		}
-		if len(ids) > 0 {
-			dec.Action = "OVERWRITE"
-			dec.ConflictFactIDs = ids
-		}
+			return out, nil
+		},
+		MutateFn: func(_ context.Context, _, candidate string, existing []domain.Fact) (domain.MutationDecision, error) {
+			dec := domain.MutationDecision{Category: "health", Tags: []string{"medical"}, IsPermanent: 0.95, Action: "INSERT", Confidence: 0.94}
+			if strings.Contains(candidate, "통합 무효화") {
+				var ids []int64
+				for _, f := range existing {
+					if f.ID == 1 || f.ID == 110 {
+						ids = append(ids, f.ID)
+					}
+				}
+				if len(ids) > 0 {
+					dec.Action = "OVERWRITE"
+					dec.ConflictFactIDs = ids
+				}
+			}
+			return dec, nil
+		},
 	}
-	return dec, nil
-}
-func (c *chunkProbeEval) VerifyPlan(_ context.Context, _ string, rules []domain.Fact) ([]domain.PlanViolation, error) {
-	var out []domain.PlanViolation
-	for _, r := range rules {
-		if strings.Contains(r.Content, "갑각류") {
-			out = append(out, domain.PlanViolation{Fact: r, Probability: 0.96, Confidence: 0.95})
-		}
-	}
-	return out, nil
 }
 
 func TestExhaustiveParallelChunkEvaluation(t *testing.T) {
 	ctx := context.Background()
-	probe := &chunkProbeEval{}
+	var scoredCount atomic.Int64
+	probe := newChunkProbeEval(&scoredCount)
 	batched := providers.NewBatchEvaluator("gemini", probe, 25, 6)
 	svc, err := memory.Open(":memory:", batched)
 	if err != nil {
@@ -310,16 +259,16 @@ func TestExhaustiveParallelChunkEvaluation(t *testing.T) {
 		_, _ = svc.CommitMemory(ctx, "일반 생활 배경 기록", "", "personal")
 	}
 
-	probe.scoredCount.Store(0)
-	probe.batchCalls.Store(0)
+	scoredCount.Store(0)
+	probe.ResetScoreCalls()
 
 	out, err := svc.QuerySessionMemory(ctx, "", "오늘 저녁 간장게장 어때?", "", "personal", true)
 	if err != nil {
 		t.Fatalf("QueryMemory error: %v", err)
 	}
-	if probe.scoredCount.Load() != 110 || probe.batchCalls.Load() != 5 {
+	if scoredCount.Load() != 110 || probe.ScoreCalls() != 5 {
 		t.Fatalf("expected 100%% exhaustive evaluation of 110 facts across 5 chunks, got facts=%d chunks=%d",
-			probe.scoredCount.Load(), probe.batchCalls.Load())
+			scoredCount.Load(), probe.ScoreCalls())
 	}
 	if !strings.Contains(out, "갑각류 알레르기") || strings.Count(out, "필수규칙 식단 체크 항목") != 45 {
 		t.Fatalf("expected #1 + all 45 must-remember facts uncut, got:\n%s", out)
@@ -333,14 +282,14 @@ func TestExhaustiveParallelChunkEvaluation(t *testing.T) {
 
 func TestMemoryBudgetWarning(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	eval.dec = domain.MutationDecision{
+	eval.Decision = domain.MutationDecision{
 		Category:          "architecture",
 		IsPermanent:       0.95,
 		IsGlobalInvariant: 0.92,
@@ -366,41 +315,16 @@ func TestMemoryBudgetWarning(t *testing.T) {
 
 func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	repo := t.TempDir()
-	gitRun := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	writeAndCommit := func(rel, body, msg string) string {
-		t.Helper()
-		full := filepath.Join(repo, rel)
-		_ = os.MkdirAll(filepath.Dir(full), 0o755)
-		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
-		}
-		gitRun("add", ".")
-		gitRun("commit", "-m", msg)
-		return gitRun("rev-parse", "--short=12", "HEAD")
-	}
-
-	gitRun("init")
-	gitRun("config", "user.email", "dev@example.com")
-	gitRun("config", "user.name", "Dev")
-
-	_ = writeAndCommit("README.md", "# Legacy Project\n", "ancient commit 1")
-	headT0 := writeAndCommit("go.mod", "module legacy\ngo 1.26.0\n", "ancient commit 2")
+	repo := testkit.InitGitRepo(t)
+	_ = testkit.WriteAndCommit(t, repo, "README.md", "# Legacy Project\n", "ancient commit 1")
+	headT0 := testkit.WriteAndCommit(t, repo, "go.mod", "module legacy\ngo 1.26.0\n", "ancient commit 2")
 
 	hint1 := svc.InspectRepoSync(ctx, "sess-git", "project:legacy", repo, false)
 	if !strings.Contains(hint1, "Git Baseline Onboarding") || !strings.Contains(hint1, headT0) || !strings.Contains(hint1, "go.mod") {
@@ -413,7 +337,7 @@ func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 		t.Fatalf("expected empty duplicate hint in same session, got:\n%s", dup)
 	}
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
 	bOut, err := svc.CommitBatch(ctx, []string{"순수 Go 1.26 모듈을 사용한다", "인증은 JWT 토큰을 사용한다"}, "", "project:legacy", repo, headT0)
 	if err != nil || !strings.Contains(bOut, "SYNCED (scope=project:legacy, last_commit="+headT0+")") {
 		t.Fatalf("expected batch commit + SYNCED, got:\n%s (%v)", bOut, err)
@@ -422,8 +346,8 @@ func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 		t.Fatalf("expected 0 sync hint when HEAD matches last_commit, got:\n%s", afterSync)
 	}
 
-	_ = writeAndCommit("internal/api.go", "package internal\n", "feat: add health endpoint")
-	headT2 := writeAndCommit("internal/auth.go", "package internal\n", "refactor(auth): replace JWT with HttpOnly session cookies")
+	_ = testkit.WriteAndCommit(t, repo, "internal/api.go", "package internal\n", "feat: add health endpoint")
+	headT2 := testkit.WriteAndCommit(t, repo, "internal/auth.go", "package internal\n", "refactor(auth): replace JWT with HttpOnly session cookies")
 
 	incHint := svc.InspectRepoSync(ctx, "sess-3", "project:legacy", repo, false)
 	if !strings.Contains(incHint, "Incremental Git Sync") ||
@@ -437,7 +361,7 @@ func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 
 	_, _ = svc.QuerySessionMemory(ctx, "sess-legacy", "인증 미들웨어 수정", "", "project:legacy", false)
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "OVERWRITE", ConflictFactIDs: []int64{2}, Confidence: 0.94}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "OVERWRITE", ConflictFactIDs: []int64{2}, Confidence: 0.94}
 	ovOut, err := svc.CommitBatch(ctx, []string{"인증은 JWT 대신 HttpOnly 세션 쿠키를 사용한다"}, "", "project:legacy", repo, headT2)
 	if err != nil || !strings.Contains(ovOut, "OVERWRITTEN") || !strings.Contains(ovOut, headT2) {
 		t.Fatalf("expected OVERWRITTEN + SYNCED to T2, got:\n%s (%v)", ovOut, err)
@@ -452,7 +376,7 @@ func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 		t.Fatalf("expected fresh query to omit obsolete Replaces lineage, got:\n%s", qOut)
 	}
 
-	headT3 := writeAndCommit("README.md", "# Legacy Project\nUpdated docs.\n", "docs: fix typo")
+	headT3 := testkit.WriteAndCommit(t, repo, "README.md", "# Legacy Project\nUpdated docs.\n", "docs: fix typo")
 	cursorOnly, err := svc.CommitBatch(ctx, nil, "", "project:legacy", repo, headT3)
 	if err != nil || cursorOnly != "SYNCED (scope=project:legacy, last_commit="+headT3+")" {
 		t.Fatalf("expected cursor-only SYNCED, got: %q (%v)", cursorOnly, err)
@@ -461,8 +385,8 @@ func TestGitHeadBaselineAndIncrementalSync(t *testing.T) {
 
 func TestSecurityGuardBlocksSecretsAndPromptInjection(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{
-		dec: domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "INSERT", Confidence: 0.95},
+	eval := &testkit.StubEval{
+		Decision: domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "INSERT", Confidence: 0.95},
 	}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
@@ -492,20 +416,20 @@ func TestSecurityGuardBlocksSecretsAndPromptInjection(t *testing.T) {
 
 func TestAdminForgetUndoConsolidateThresholdsAndQuery(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{}
+	eval := &testkit.StubEval{DefaultScore: 4.2}
 	svc, err := memory.Open(":memory:", eval)
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
 	defer svc.Close()
 
-	eval.dec = domain.MutationDecision{Category: "security", Tags: []string{"auth"}, IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
+	eval.Decision = domain.MutationDecision{Category: "security", Tags: []string{"auth"}, IsPermanent: 0.92, Action: "INSERT", Confidence: 0.90}
 	_, _ = svc.CommitMemory(ctx, "세션 쿠키에 HttpOnly 플래그를 설정한다", "", "project:dash")
-	eval.dec = domain.MutationDecision{Category: "security", Tags: []string{"api"}, IsPermanent: 0.92, Action: "INSERT", Confidence: 0.91}
+	eval.Decision = domain.MutationDecision{Category: "security", Tags: []string{"api"}, IsPermanent: 0.92, Action: "INSERT", Confidence: 0.91}
 	_, _ = svc.CommitMemory(ctx, "세션 쿠키에 Secure 플래그를 설정한다", "", "project:dash")
 	_, _ = svc.CommitMemory(ctx, "세션 쿠키는 SameSite=Lax를 기본으로 한다", "", "project:dash")
 
-	eval.dec = domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "OVERWRITE", ConflictFactIDs: []int64{1, 2}, Confidence: 0.94}
+	eval.Decision = domain.MutationDecision{Category: "security", IsPermanent: 0.95, Action: "OVERWRITE", ConflictFactIDs: []int64{1, 2}, Confidence: 0.94}
 	_, _ = svc.CommitMemory(ctx, "잘못 병합된 임시 인증 규칙", "", "project:dash")
 
 	undoMsg, err := svc.UndoMemory(ctx, 4)
@@ -572,7 +496,7 @@ func TestAdminForgetUndoConsolidateThresholdsAndQuery(t *testing.T) {
 func TestSQLiteFilePermissionsAndCardinalitySemantics(t *testing.T) {
 	ctx := context.Background()
 	dbFile := filepath.Join(t.TempDir(), "sec.db")
-	svc, err := memory.Open(dbFile, &stubEval{})
+	svc, err := memory.Open(dbFile, &testkit.StubEval{})
 	if err != nil {
 		t.Fatalf("memory.Open(sec.db): %v", err)
 	}
@@ -590,8 +514,8 @@ func TestSQLiteFilePermissionsAndCardinalitySemantics(t *testing.T) {
 		}
 	}
 
-	prefEval := &stubEval{
-		dec: domain.MutationDecision{
+	prefEval := &testkit.StubEval{
+		Decision: domain.MutationDecision{
 			Category:          "convention",
 			Tags:              []string{"golang", "typescript"},
 			Tier:              "preference",
@@ -619,9 +543,9 @@ func TestSQLiteFilePermissionsAndCardinalitySemantics(t *testing.T) {
 		t.Fatalf("expected both preferences active with soft preference badge, got:\n%s", qPref)
 	}
 
-	prefEval.dec.Cardinality = "exclusive"
-	prefEval.dec.Action = "OVERWRITE"
-	prefEval.dec.ConflictFactIDs = []int64{1}
+	prefEval.Decision.Cardinality = "exclusive"
+	prefEval.Decision.Action = "OVERWRITE"
+	prefEval.Decision.ConflictFactIDs = []int64{1}
 	res3, _ := prefSvc.CommitMemory(ctx, "프로그래밍 언어 golang 대신 rust 선호", "", "global")
 	if !strings.Contains(res3, "OVERWRITTEN") {
 		t.Fatalf("expected exclusive replacement to OVERWRITE, got: %s", res3)
@@ -630,8 +554,8 @@ func TestSQLiteFilePermissionsAndCardinalitySemantics(t *testing.T) {
 
 func TestSubCategoryPersonalInProjectAndRevocation(t *testing.T) {
 	ctx := context.Background()
-	eval := &stubEval{
-		dec: domain.MutationDecision{
+	eval := &testkit.StubEval{
+		Decision: domain.MutationDecision{
 			Category:          "convention",
 			SubCategory:       "auto_sub",
 			Tier:              "rule",
@@ -762,7 +686,7 @@ func TestServiceTaskRoutingDecisionAndGenerativeFallbacks(t *testing.T) {
 
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "routing_test.db")
-	svc, err := memory.Open(dbPath, &stubEval{})
+	svc, err := memory.Open(dbPath, &testkit.StubEval{})
 	if err != nil {
 		t.Fatalf("memory.Open failed: %v", err)
 	}
@@ -809,39 +733,31 @@ func TestServiceTaskRoutingDecisionAndGenerativeFallbacks(t *testing.T) {
 	}
 }
 
-type bundleMergeStubEval struct{}
-
-func (bundleMergeStubEval) Name() string { return "stub:bundle" }
-func (bundleMergeStubEval) ScoreRelevance(_ context.Context, _ string, _ []domain.Fact) ([]domain.ScoredFact, error) {
-	return nil, nil
-}
-func (bundleMergeStubEval) VerifyPlan(_ context.Context, _ string, _ []domain.Fact) ([]domain.PlanViolation, error) {
-	return nil, nil
-}
-func (bundleMergeStubEval) EvaluateMutation(_ context.Context, _, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
-	switch {
-	case strings.Contains(cand, "duplicate-semantic"):
-		var tgt int64
-		if len(existing) > 0 {
-			tgt = existing[0].ID
-		}
-		return domain.MutationDecision{Action: "IGNORE", ConflictFactID: tgt, Confidence: 0.95, IsPermanent: 0.95}, nil
-	case strings.Contains(cand, "replace-existing"):
-		var tgt int64
-		for _, f := range existing {
-			if strings.Contains(f.Content, "Old port rule") {
-				tgt = f.ID
-				break
-			}
-		}
-		return domain.MutationDecision{Action: "OVERWRITE", ConflictFactID: tgt, Category: "architecture", Confidence: 0.95, IsPermanent: 0.95}, nil
-	default:
-		return domain.MutationDecision{Action: "INSERT", Category: "architecture", Confidence: 0.95, IsPermanent: 0.95}, nil
-	}
-}
-
 func TestBundleExportImportExactMergeAndServerIsolation(t *testing.T) {
-	svc, err := memory.Open(filepath.Join(t.TempDir(), "bundle.db"), bundleMergeStubEval{})
+	svc, err := memory.Open(filepath.Join(t.TempDir(), "bundle.db"), &testkit.StubEval{
+		EvalName: "stub:bundle",
+		MutateFn: func(_ context.Context, _, cand string, existing []domain.Fact) (domain.MutationDecision, error) {
+			switch {
+			case strings.Contains(cand, "duplicate-semantic"):
+				var tgt int64
+				if len(existing) > 0 {
+					tgt = existing[0].ID
+				}
+				return domain.MutationDecision{Action: "IGNORE", ConflictFactID: tgt, Confidence: 0.95, IsPermanent: 0.95}, nil
+			case strings.Contains(cand, "replace-existing"):
+				var tgt int64
+				for _, f := range existing {
+					if strings.Contains(f.Content, "Old port rule") {
+						tgt = f.ID
+						break
+					}
+				}
+				return domain.MutationDecision{Action: "OVERWRITE", ConflictFactID: tgt, Category: "architecture", Confidence: 0.95, IsPermanent: 0.95}, nil
+			default:
+				return domain.MutationDecision{Action: "INSERT", Category: "architecture", Confidence: 0.95, IsPermanent: 0.95}, nil
+			}
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

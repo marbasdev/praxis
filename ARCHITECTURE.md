@@ -32,7 +32,7 @@ flowchart LR
 ## 2. Package Layering (Strict Acyclic DAG)
 
 **Dependency Direction**: `cmd/praxis → app → transport → modules → inference → infra → domain`  
-*(Upward imports, raw SQL inside transport packages, and `git` execution outside `internal/infra/git` are blocked by `TestArchitectureBoundaries` AST checks.)*
+*(Upward imports, raw SQL inside transport packages, `git` execution outside `internal/infra/git`, and production imports of the shared `internal/testkit` test harness are blocked by `TestArchitectureBoundaries` AST checks.)*
 
 | Layer | Packages | Responsibility & Boundary |
 | :--- | :--- | :--- |

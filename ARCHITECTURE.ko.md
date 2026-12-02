@@ -32,7 +32,7 @@ flowchart LR
 ## 2. 패키지 계층 경계 (단방향 비순환 DAG)
 
 **의존 방향**: `cmd/praxis → app → transport → modules → inference → infra → domain`  
-*(역방향 참조, 전달 계층의 Raw SQL 직접 실행, `internal/infra/git` 외부의 `git` 명령 호출은 `TestArchitectureBoundaries` AST 검사로 차단합니다.)*
+*(역방향 참조, 전달 계층의 Raw SQL 직접 실행, `internal/infra/git` 외부의 `git` 명령 호출, 프로덕션 코드의 공통 테스트 하네스(`internal/testkit`) 임포트는 `TestArchitectureBoundaries` AST 검사로 차단합니다.)*
 
 | 계층 | 패키지 | 책임 및 경계 |
 | :--- | :--- | :--- |

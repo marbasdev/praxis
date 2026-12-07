@@ -248,7 +248,7 @@ func (s *Service) QueryGuardrailLogsPage(ctx context.Context, q domain.Guardrail
 	return out, nil
 }
 
-func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) ([]domain.GuardrailRuleRefinement, string, error) {
+func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string, filterRuleID, filterLogID int64) ([]domain.GuardrailRuleRefinement, string, error) {
 	if s == nil || s.db == nil || s.mem == nil {
 		return nil, "none", fmt.Errorf("guardrail service unavailable")
 	}
@@ -258,49 +258,54 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 	}
 	curAcc := s.mem.CurrentAccount(ctx)
 	visSQL, visArgs := guardrailVisibilitySQL(ctx, curAcc)
-	qArgs := append([]any{sc, sc}, visArgs...)
-
-	rows, err := s.db.QueryContext(ctx, `
+	qSQL := `
 		SELECT id, violated_ids, COALESCE(plan_snippet, ''), COALESCE(created_at, '')
 		FROM guardrail_logs
-		WHERE blocked = 1 AND COALESCE(violated_ids, '') != '' AND (? = '' OR scope = ?) AND `+visSQL+`
-		ORDER BY id DESC
-		LIMIT 300`, qArgs...)
+		WHERE blocked = 1 AND COALESCE(violated_ids, '') != '' AND (? = '' OR scope = ?)`
+	qArgs := []any{sc, sc}
+	if filterLogID > 0 {
+		qSQL += ` AND id = ?`
+		qArgs = append(qArgs, filterLogID)
+	}
+	qSQL += ` AND (` + visSQL + `) ORDER BY id DESC LIMIT 300`
+	qArgs = append(qArgs, visArgs...)
+
+	rows, err := s.db.QueryContext(ctx, qSQL, qArgs...)
 	if err != nil {
 		return nil, "none", err
 	}
 	defer rows.Close()
 
-	type frictionAgg struct {
-		hitCount    int
-		lastLogID   int64
-		lastBlocked string
-		snippets    []string
-		seenSnip    map[string]bool
+	type rawLogHit struct {
+		logID     int64
+		ruleIDs   []int64
+		snippet   string
+		createdAt string
 	}
-	aggByID := make(map[int64]*frictionAgg)
+	var hits []rawLogHit
+	candidateSet := make(map[int64]bool)
 	for rows.Next() {
 		var logID int64
 		var rawIDs, snippet, createdAt string
 		if err := rows.Scan(&logID, &rawIDs, &snippet, &createdAt); err != nil {
 			return nil, "none", err
 		}
-		snip := strings.TrimSpace(domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), 320))
-		for _, rid := range domain.ParseInt64IDList(rawIDs) {
-			a := aggByID[rid]
-			if a == nil {
-				a = &frictionAgg{
-					lastLogID:   logID,
-					lastBlocked: createdAt,
-					seenSnip:    make(map[string]bool),
-				}
-				aggByID[rid] = a
+		parsedIDs := domain.ParseInt64IDList(rawIDs)
+		var keptIDs []int64
+		for _, rid := range parsedIDs {
+			if filterRuleID > 0 && rid != filterRuleID {
+				continue
 			}
-			a.hitCount++
-			if snip != "" && len(a.snippets) < 4 && !a.seenSnip[snip] {
-				a.seenSnip[snip] = true
-				a.snippets = append(a.snippets, snip)
-			}
+			keptIDs = append(keptIDs, rid)
+			candidateSet[rid] = true
+		}
+		if len(keptIDs) > 0 {
+			hits = append(hits, rawLogHit{
+				logID:     logID,
+				ruleIDs:   keptIDs,
+				snippet:   strings.TrimSpace(domain.TruncateUTF8Bytes(strings.TrimSpace(snippet), 320)),
+				createdAt: createdAt,
+			})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -311,17 +316,60 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 	if s.router != nil {
 		engineLabel = s.router.ProviderNameForTask(ctx, domain.TaskConsolidate)
 	}
-	if len(aggByID) == 0 {
+	if len(candidateSet) == 0 {
 		return nil, engineLabel, nil
 	}
 
-	allIDs := make([]int64, 0, len(aggByID))
-	for id := range aggByID {
+	allIDs := make([]int64, 0, len(candidateSet))
+	for id := range candidateSet {
 		allIDs = append(allIDs, id)
 	}
 	recs, err := s.mem.GetRecordsByIDs(ctx, allIDs)
 	if err != nil {
 		return nil, engineLabel, err
+	}
+	recByID := make(map[int64]domain.MemoryRecord, len(recs))
+	for _, r := range recs {
+		if r.Active && domain.CanModifyScope(ctx, r.Scope) == nil {
+			recByID[r.ID] = r
+		}
+	}
+
+	type frictionAgg struct {
+		hitCount    int
+		lastLogID   int64
+		lastBlocked string
+		snippets    []string
+		seenSnip    map[string]bool
+	}
+	aggByID := make(map[int64]*frictionAgg)
+	explicitTarget := filterLogID > 0 || filterRuleID > 0
+	for _, h := range hits {
+		for _, rid := range h.ruleIDs {
+			r, ok := recByID[rid]
+			if !ok {
+				continue
+			}
+			// Exclude stale logs already covered by a previous rule edit or rejected-refinement dismissal,
+			// unless the user explicitly clicked a specific log/rule shortcut in the UI.
+			if !explicitTarget && h.logID <= r.RefineCursorLogID {
+				continue
+			}
+			a := aggByID[rid]
+			if a == nil {
+				a = &frictionAgg{
+					lastLogID:   h.logID,
+					lastBlocked: h.createdAt,
+					seenSnip:    make(map[string]bool),
+				}
+				aggByID[rid] = a
+			}
+			a.hitCount++
+			if h.snippet != "" && len(a.snippets) < 4 && !a.seenSnip[h.snippet] {
+				a.seenSnip[h.snippet] = true
+				a.snippets = append(a.snippets, h.snippet)
+			}
+		}
 	}
 
 	type rankedFriction struct {
@@ -329,14 +377,11 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 		lastLogID int64
 	}
 	var ranked []rankedFriction
-	for _, r := range recs {
-		if !r.Active || domain.CanModifyScope(ctx, r.Scope) != nil {
-			continue
-		}
-		a := aggByID[r.ID]
+	for rid, a := range aggByID {
 		if a == nil || a.hitCount <= 0 {
 			continue
 		}
+		r := recByID[rid]
 		ranked = append(ranked, rankedFriction{
 			lastLogID: a.lastLogID,
 			item: domain.GuardrailRuleFriction{
@@ -367,8 +412,10 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 		ranked = ranked[:12]
 	}
 	frictions := make([]domain.GuardrailRuleFriction, len(ranked))
+	maxLogByRule := make(map[int64]int64, len(ranked))
 	for i, rf := range ranked {
 		frictions[i] = rf.item
+		maxLogByRule[rf.item.Rule.ID] = rf.lastLogID
 	}
 
 	if s.router == nil {
@@ -399,6 +446,7 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 		if domain.CheckSecurityGuard(it.RefinedContent) != "" {
 			continue
 		}
+		it.MaxLogID = maxLogByRule[it.ID]
 		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -410,10 +458,11 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string) (
 	return out, ev.Name(), nil
 }
 
-func (s *Service) ApplyRuleRefinements(ctx context.Context, items []domain.GuardrailRuleRefinement) (int, error) {
+func (s *Service) ApplyRuleRefinements(ctx context.Context, items []domain.GuardrailRuleRefinement, dismissed map[int64]int64) (int, int, error) {
 	if s == nil || s.mem == nil {
-		return 0, fmt.Errorf("guardrail service unavailable")
+		return 0, 0, fmt.Errorf("guardrail service unavailable")
 	}
+	appliedIDs := make(map[int64]bool, len(items))
 	updated := 0
 	for _, it := range items {
 		txt := strings.TrimSpace(it.RefinedContent)
@@ -421,9 +470,20 @@ func (s *Service) ApplyRuleRefinements(ctx context.Context, items []domain.Guard
 			continue
 		}
 		if err := s.mem.UpdateMemoryFull(ctx, it.ID, "", "", nil, txt, nil); err != nil {
-			return updated, err
+			return updated, 0, err
 		}
+		appliedIDs[it.ID] = true
 		updated++
 	}
-	return updated, nil
+	cleanDismissed := make(map[int64]int64, len(dismissed))
+	for id, cur := range dismissed {
+		if id > 0 && !appliedIDs[id] {
+			cleanDismissed[id] = cur
+		}
+	}
+	skipped, err := s.mem.AdvanceRefineCursors(ctx, cleanDismissed)
+	if err != nil {
+		return updated, skipped, err
+	}
+	return updated, skipped, nil
 }

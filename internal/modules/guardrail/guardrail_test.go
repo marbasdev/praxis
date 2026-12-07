@@ -998,7 +998,7 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 	}
 	st := newTestStack(t, ":memory:", eval)
 
-	if emptyItems, _, err := st.gr.SuggestRuleRefinements(ctx, "project:demo"); err != nil || len(emptyItems) != 0 || refineCalls != 0 {
+	if emptyItems, _, err := st.gr.SuggestRuleRefinements(ctx, "project:demo", 0, 0); err != nil || len(emptyItems) != 0 || refineCalls != 0 {
 		t.Fatalf("expected 0 items and 0 LLM calls with no blocked logs, got items=%+v calls=%d err=%v", emptyItems, refineCalls, err)
 	}
 
@@ -1015,11 +1015,11 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 			Blocked: true, ViolatedIDs: []int64{1}, PlanSnippet: snip,
 		})
 	}
-	_, _ = st.gr.RecordGuardrailLog(ctx, domain.GuardrailLogInput{
+	log2ID, _ := st.gr.RecordGuardrailLog(ctx, domain.GuardrailLogInput{
 		Scope: "project:demo", Source: "claude-stop", Blocked: true, ViolatedIDs: []int64{2}, PlanSnippet: "http.Get(url)",
 	})
 
-	items, engineName, err := st.gr.SuggestRuleRefinements(ctx, "project:demo")
+	items, engineName, err := st.gr.SuggestRuleRefinements(ctx, "project:demo", 0, 0)
 	if err != nil || engineName != "stub" || len(items) != 2 || refineCalls != 1 {
 		t.Fatalf("unexpected SuggestRuleRefinements: engine=%q calls=%d err=%v items=%+v", engineName, refineCalls, err, items)
 	}
@@ -1030,8 +1030,10 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 	sessCtx := domain.WithSessionID(ctx, "sess-refine-delta")
 	_, _ = st.mem.QuerySessionMemory(sessCtx, "sess-refine-delta", "check logging", "", "project:demo", false)
 
-	if applied, err := st.gr.ApplyRuleRefinements(ctx, items[:1]); err != nil || applied != 1 {
-		t.Fatalf("ApplyRuleRefinements failed: applied=%d err=%v", applied, err)
+	// Apply #1 and dismiss #2 (rejected buffer): neither should re-trigger from stale logs!
+	dismissed := map[int64]int64{items[1].ID: items[1].MaxLogID}
+	if applied, skipped, err := st.gr.ApplyRuleRefinements(ctx, items[:1], dismissed); err != nil || applied != 1 || skipped != 1 {
+		t.Fatalf("ApplyRuleRefinements failed: applied=%d skipped=%d err=%v", applied, skipped, err)
 	}
 	recs, _ := st.mem.GetRecordsByIDs(ctx, []int64{1})
 	if len(recs) != 1 || !recs[0].Pinned || !strings.Contains(recs[0].Content, "대신 표준 헬퍼 사용") {
@@ -1039,6 +1041,23 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 	}
 	if deltaOut, _ := st.mem.QuerySessionMemory(sessCtx, "sess-refine-delta", "check logging", "", "project:demo", false); !strings.Contains(deltaOut, "Updated #1") {
 		t.Fatalf("expected active session to receive in-place Updated #1 delta, got:\n%s", deltaOut)
+	}
+
+	if afterItems, _, err := st.gr.SuggestRuleRefinements(ctx, "project:demo", 0, 0); err != nil || len(afterItems) != 0 || refineCalls != 1 {
+		t.Fatalf("expected 0 stale re-proposals and 0 extra LLM calls after apply+dismiss, got items=%+v calls=%d err=%v", afterItems, refineCalls, err)
+	}
+
+	// Explicit single-log row click still works on demand even after dismissal.
+	if targeted, _, err := st.gr.SuggestRuleRefinements(ctx, "project:demo", 2, log2ID); err != nil || len(targeted) != 1 || targeted[0].ID != 2 {
+		t.Fatalf("expected explicit log/rule target to refine #2 on demand, got items=%+v err=%v", targeted, err)
+	}
+
+	// A new blocked log after cursor re-enables #2 automatically.
+	_, _ = st.gr.RecordGuardrailLog(ctx, domain.GuardrailLogInput{
+		Scope: "project:demo", Source: "claude-stop", Blocked: true, ViolatedIDs: []int64{2}, PlanSnippet: "http.Post(url)",
+	})
+	if freshItems, _, err := st.gr.SuggestRuleRefinements(ctx, "project:demo", 0, 0); err != nil || len(freshItems) != 1 || freshItems[0].ID != 2 || freshItems[0].HitCount != 1 {
+		t.Fatalf("expected only new post-cursor log for #2 (HitCount=1), got items=%+v err=%v", freshItems, err)
 	}
 
 	t.Run("CodeModeREPLAndWorkflowScriptExtraction", func(t *testing.T) {

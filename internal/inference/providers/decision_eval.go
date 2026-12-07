@@ -145,7 +145,7 @@ func (d *decisionEvaluator) EvaluateMutation(ctx context.Context, scope, candida
 			"invariant":  "Core architecture/safety rule or strict prohibition (always surfaced in context).",
 			"rule":       "Standard architectural decision, convention, or current state.",
 			"preference": "Soft preference, favored language/tool, or personal taste (non-binding hint).",
-			"transient":  "Temporary debug log or ephemeral chatter.",
+			"transient":  "Temporary debug log, ephemeral chatter, or generic domain-agnostic platitude lacking concrete targets/tools/conditions.",
 		}},
 		"card": {Type: "choice", Instructions: "Can multiple items coexist for this subject, or is it mutually exclusive?", Criteria: map[string]string{
 			"exclusive": "Only one value/state can hold at a time, or Candidate explicitly replaces/negates a previous state.",
@@ -393,7 +393,7 @@ func (d *decisionEvaluator) CalibrateConfidence(ctx context.Context, scope strin
 		"band_90": "0.90-0.94: explicit, concrete architectural, database, API, or operational rule with unambiguous conditions.",
 		"band_85": "0.85-0.89: standard coding, UI layout, or workflow convention.",
 		"band_80": "0.80-0.84: soft preference, stylistic taste, or situational hint.",
-		"band_75": "<0.80: vague, overly broad, or underspecified note.",
+		"band_75": "<0.80: vague, generic domain-agnostic platitude, or underspecified note.",
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Scope: %s\nMemories:\n", scope)

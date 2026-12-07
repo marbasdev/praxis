@@ -160,10 +160,10 @@ Evaluate Candidate Fact against Existing Facts using semantic reasoning:
 - sub_category: concise lowercase sub-category slug. Reuse an existing sub-category under that category when applicable, or introduce a concise new sub-category slug when a clear sub-topic exists ("" only if genuinely broad).
 - tags: 1 to 3 concise lowercase sub-topic keywords.
 - tier:
-  * 'invariant': strict core architecture or safety rule (is_global_invariant >= 0.88).
-  * 'rule': standard architectural decision, convention, or current factual state (is_permanent >= 0.80).
+  * 'invariant': strict core architecture or safety rule with concrete boundary/prohibition (is_global_invariant >= 0.88).
+  * 'rule': concrete architectural decision, convention, or current factual state naming specific tools, paths, APIs, or failure conditions (is_permanent >= 0.80).
   * 'preference': soft preference, favored option, or personal taste — non-binding hint (category='preference', is_global_invariant <= 0.20).
-  * 'transient': temporary debug log, scratch note, or ephemeral chatter (is_permanent <= 0.30).
+  * 'transient': temporary debug log, scratch note, ephemeral chatter, OR generic domain-agnostic platitudes ("handle errors carefully", "write clean/performant code", "verify results") lacking concrete targets, tools, or failure conditions (is_permanent <= 0.30).
 - cardinality:
   * 'exclusive': only ONE state/value can hold at a time for this subject, OR Candidate explicitly replaces, negates, or switches away from an Existing fact.
   * 'additive': MULTIPLE items/values can coexist simultaneously for this subject (e.g. preferring multiple programming languages, tools, foods, or adding complementary rules).
@@ -171,12 +171,12 @@ Evaluate Candidate Fact against Existing Facts using semantic reasoning:
   * 'IGNORE' with matching conflict_fact_ids ONLY if an Existing fact already states the exact same meaning as Candidate.
   * 'OVERWRITE' with conflict_fact_ids ONLY when cardinality is 'exclusive' and Candidate contradicts or supersedes those Existing fact(s).
   * 'INSERT' with [] when Candidate is new OR when cardinality is 'additive' (coexisting items).
-- confidence (0.00 to 1.00): individual certainty and explicitness of this Candidate and action:
+- confidence (0.00 to 1.00): individual certainty and actionable specificity (failure mechanism, named tool/path/API remedy, or explicit forbidden anti-pattern):
   * 0.95-1.00: explicit core architecture/safety rule, hard prohibition, or strict security boundary.
-  * 0.90-0.94: unambiguous architectural, schema, API, or workflow decision, or clear exclusive replacement.
-  * 0.85-0.89: standard coding/UI convention or agreed implementation guideline.
+  * 0.90-0.94: unambiguous architectural, schema, API, or workflow decision with concrete conditions or remedies.
+  * 0.85-0.89: concrete coding/UI convention or agreed implementation guideline.
   * 0.80-0.84: soft preference, stylistic taste, or narrow situational preference.
-  * <0.80: vague, speculative, incomplete, or uncertain statement.
+  * <0.80: vague, generic domain-agnostic advice, speculative, or underspecified statement.
 Existing:
 `, scope, presets)
 
@@ -253,7 +253,7 @@ Evaluate each Candidate Fact (by its 0-based "index") against Existing Facts usi
 - category: concise lowercase domain slug. Reuse an existing Preset Taxonomy category when applicable; if none fits, introduce a concise new category slug.
 - sub_category: concise lowercase sub-category slug. Reuse an existing sub-category under that category when applicable, or introduce a concise new sub-category slug when a clear sub-topic exists ("" only if genuinely broad).
 - tags: 1 to 3 concise lowercase sub-topic keywords.
-- tier: 'invariant' | 'rule' | 'preference' | 'transient'.
+- tier: 'invariant' | 'rule' | 'preference' | 'transient' (mark generic domain-agnostic platitudes without concrete targets/tools/failure conditions as 'transient' with is_permanent <= 0.30).
 - cardinality: 'exclusive' | 'additive'.
 - action:
   * 'IGNORE' with matching conflict_fact_ids ONLY if an Existing fact already states the exact same meaning as that Candidate.
@@ -392,12 +392,12 @@ func (e *schemaEvaluator) CalibrateConfidence(ctx context.Context, scope string,
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, `Scope: %s
-Assign an individual semantic confidence (0.00 to 1.00) to EACH stored memory below using this exact rubric (differentiate each item accurately according to its specificity and binding strength):
+Assign an individual semantic confidence (0.00 to 1.00) to EACH stored memory below using this exact rubric (reward concrete failure mechanisms, named tools/paths/APIs, and explicit forbidden anti-patterns; penalize generic domain-agnostic advice):
 - 0.95-1.00: strict core architecture/safety rule, hard prohibition, security/safety boundary, or core system contract.
-- 0.90-0.94: explicit, concrete architectural, database, API, or operational rule with unambiguous conditions.
-- 0.85-0.89: standard coding, UI layout, or workflow convention.
+- 0.90-0.94: explicit, concrete architectural, database, API, or operational rule with unambiguous conditions or remedies.
+- 0.85-0.89: concrete coding, UI layout, or workflow convention.
 - 0.80-0.84: soft preference, stylistic taste, or situational hint.
-- <0.80: vague, overly broad, or underspecified note.
+- <0.80: vague, generic domain-agnostic platitude ("handle errors carefully", "optimize performance"), or underspecified note.
 
 Memories:
 `, scope)
@@ -442,7 +442,7 @@ func (e *schemaEvaluator) ConsolidateFacts(ctx context.Context, scope, category 
 		return "", nil
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Scope: %s\nCategory: %s\nMerge the following related/overlapping rules into ONE ultra-concise single-sentence rule (target 90-145 characters, strictly <= 165 characters max) preserving core constraints while removing verbose phrasing.\nCRITICAL: Write merged_content in the exact same language as the input facts (e.g., if the input facts are in Korean, output Korean; never translate into English):\n", scope, category)
+	fmt.Fprintf(&sb, "Scope: %s\nCategory: %s\nMerge the following related/overlapping rules into ONE ultra-concise single-sentence rule (target 90-145 characters, strictly <= 165 characters max). Strip filler prose ONLY—never drop concrete failure mechanisms, explicit forbidden anti-patterns, or named tools/paths/APIs into generic advice.\nCRITICAL: Write merged_content in the exact same language as the input facts (e.g., if the input facts are in Korean, output Korean; never translate into English):\n", scope, category)
 	for _, f := range facts {
 		fmt.Fprintf(&sb, "- [#%d] %s\n", f.ID, f.Content)
 	}
@@ -481,7 +481,7 @@ Rules:
 1. Group memories that address the same narrow feature/subsystem or partially repeat each other (e.g., multiple rules about the same UI modal, tab behavior, onboarding step, or category feature). Do NOT merge completely unrelated domains. If truly no pair is related, return {"groups": []}.
 2. Keep [pinned] core rules separate from [general] unpinned items unless they state the same rule.
 3. Each memory #ID may appear in AT MOST ONE group.
-4. merged_content MUST be compact and dense: target 90-145 characters (strictly <= 165 characters max), written in the EXACT SAME LANGUAGE as the source memories (e.g., Korean input -> Korean output; never translate to English).
+4. merged_content MUST be compact and dense: target 90-145 characters (strictly <= 165 characters max), written in the EXACT SAME LANGUAGE as the source memories (e.g., Korean input -> Korean output; never translate to English), preserving concrete failure conditions, forbidden anti-patterns, and named tools/paths/APIs rather than generalizing into vague advice.
 5. reason MUST be a short phrase (<= 40 characters, same language) naming the shared topic being consolidated.
 
 Active Memories:

@@ -133,20 +133,21 @@ type CleanupPlan struct {
 }
 
 type MemoryRecord struct {
-	ID           int64    `json:"id"`
-	Scope        string   `json:"scope"`
-	Account      string   `json:"account"`
-	Category     string   `json:"category"`
-	SubCategory  string   `json:"sub_category"`
-	Tags         []string `json:"tags"`
-	Content      string   `json:"content"`
-	Confidence   float64  `json:"confidence"`
-	Pinned       bool     `json:"pinned"`
-	Active       bool     `json:"active"`
-	CanUndo      bool     `json:"can_undo,omitempty"`
-	SupersededBy *int64   `json:"superseded_by"`
-	Replaces     []string `json:"replaces,omitempty"`
-	CreatedAt    string   `json:"created_at"`
+	ID                int64    `json:"id"`
+	Scope             string   `json:"scope"`
+	Account           string   `json:"account"`
+	Category          string   `json:"category"`
+	SubCategory       string   `json:"sub_category"`
+	Tags              []string `json:"tags"`
+	Content           string   `json:"content"`
+	Confidence        float64  `json:"confidence"`
+	Pinned            bool     `json:"pinned"`
+	Active            bool     `json:"active"`
+	CanUndo           bool     `json:"can_undo,omitempty"`
+	SupersededBy      *int64   `json:"superseded_by"`
+	Replaces          []string `json:"replaces,omitempty"`
+	RefineCursorLogID int64    `json:"refine_cursor_log_id,omitempty"`
+	CreatedAt         string   `json:"created_at"`
 }
 
 type DashboardStats struct {

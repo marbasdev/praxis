@@ -154,6 +154,11 @@
                 <button type="button" class="tag-chip" style="cursor:pointer;color:var(--danger);border-color:var(--danger);font-weight:700;"
                   hx-get="/ui/modal/detail?id={{.}}" hx-target="#modalHost" hx-swap="innerHTML">#{{.}}</button>
               {{end}}
+              {{if and .Blocked .ViolatedIDs}}
+                <button type="button" class="tag-chip" style="cursor:pointer;color:var(--accent);border-color:var(--accent);font-weight:600;"
+                  hx-get="/ui/modal/guardrail-refine?refine_scope={{urlquery .Scope}}&rule_id={{index .ViolatedIDs 0}}&log_id={{.ID}}"
+                  hx-target="#modalHost" hx-swap="innerHTML">{{t $.Lang "btn_gr_refine_row"}}</button>
+              {{end}}
             </div>
             <span style="font-family:var(--mono);font-size:0.71rem;color:var(--subtle);">#{{.ID}} · {{.CreatedAt}}</span>
           </div>

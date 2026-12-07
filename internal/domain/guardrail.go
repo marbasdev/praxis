@@ -77,6 +77,7 @@ type GuardrailRuleRefinement struct {
 	SubCategory     string   `json:"sub_category,omitempty"`
 	Pinned          bool     `json:"pinned"`
 	HitCount        int      `json:"hit_count"`
+	MaxLogID        int64    `json:"max_log_id,omitempty"`
 	OriginalContent string   `json:"original_content"`
 	RefinedContent  string   `json:"refined_content"`
 	Reason          string   `json:"reason"`

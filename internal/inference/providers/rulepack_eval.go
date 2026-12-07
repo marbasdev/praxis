@@ -231,10 +231,11 @@ func (e *schemaEvaluator) SuggestGuardrailRefinements(ctx context.Context, scope
 	var sb strings.Builder
 	fmt.Fprintf(&sb, `Scope: %s
 Inspect the active rules below together with real blocked action snippets from guardrail_logs.
-Suggest a clearer "refined_content" ONLY for rules where wording friction is evident:
-1. Missing actionable alternative: if a rule only says "do not use X" and agents repeatedly hit it, add the concrete approved alternative ("instead use Y") if evident from the rule/project context.
-2. Overbroad boundary: if a rule's phrasing is ambiguously broad compared to its clear intent, tighten its scope/condition without weakening any security or architectural invariant.
+Suggest a bounded, surgical "refined_content" ONLY for rules where wording friction is evident:
+1. Missing executable alternative: if a rule only says "do not use X" and agents repeatedly hit it, add the concrete approved tool/path/API alternative ("instead use Y") alongside the specific forbidden anti-pattern.
+2. Ambiguous trigger boundary: if a rule's phrasing is overly broad compared to its clear failure mechanism, tighten the exact trigger condition without weakening any security or architectural invariant.
 Rules:
+- Bounded Edit: preserve existing working constraints in the rule; edit ONLY the ambiguous clause or missing remedy rather than rewriting unrelated parts.
 - OMIT rules whose current wording is already clear and actionable (when the blocked snippet was simply a genuine violation that should stay blocked).
 - Write "refined_content" and "reason" in the EXACT SAME LANGUAGE as the original rule (never translate).
 - Keep "refined_content" a single concise sentence (<= 220 chars, no newlines) and "reason" <= 60 chars.

@@ -208,6 +208,8 @@ type ssrVerifyResultsData struct {
 type ssrGuardrailRefineModalData struct {
 	Lang        string
 	Scope       string
+	RuleID      int64
+	LogID       int64
 	Scopes      []string
 	SourceLabel string
 	Error       string

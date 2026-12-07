@@ -657,7 +657,9 @@
 
   <div style="padding:0.65rem 1.15rem 0;display:flex;flex-direction:column;gap:0.5rem;">
     <div style="font-size:0.76rem;color:var(--muted);line-height:1.45;">{{t .Lang "gr_refine_desc"}}</div>
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+    <div id="grRefineContextParams" style="display:flex;justify-content:space-between;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+      {{if gt .RuleID 0}}<input type="hidden" name="rule_id" value="{{.RuleID}}">{{end}}
+      {{if gt .LogID 0}}<input type="hidden" name="log_id" value="{{.LogID}}">{{end}}
       <div style="display:flex;align-items:center;gap:0.45rem;flex:1;min-width:210px;">
         <label for="grRefineScope" style="font-size:0.76rem;font-weight:600;color:var(--muted);white-space:nowrap;">{{t .Lang "lbl_scope"}}</label>
         <select id="grRefineScope" name="refine_scope" style="flex:1;max-width:260px;"
@@ -668,7 +670,7 @@
         </select>
       </div>
       <button type="button" class="btn btn-sm"
-        hx-post="/ui/guardrail-logs/refine/suggest" hx-include="#grRefineScope"
+        hx-post="/ui/guardrail-logs/refine/suggest" hx-include="#grRefineContextParams"
         hx-target="#grRefinePlanHost" hx-swap="innerHTML" hx-indicator="#grRefineLoadingBox">{{t .Lang "btn_reanalyze"}}</button>
     </div>
   </div>
@@ -680,7 +682,7 @@
   </div>
 
   <div id="grRefinePlanHost"
-    hx-post="/ui/guardrail-logs/refine/suggest" hx-trigger="load" hx-include="#grRefineScope" hx-swap="innerHTML">
+    hx-post="/ui/guardrail-logs/refine/suggest" hx-trigger="load" hx-include="#grRefineContextParams" hx-swap="innerHTML">
     <div class="dlg-body" style="padding-top:0.75rem;">
       <div class="sub-panel" style="padding:1.1rem;text-align:center;color:var(--accent);font-weight:600;border-color:var(--accent);">
         {{t .Lang "ai_analyzing"}}
@@ -698,6 +700,7 @@
 <form id="grRefineApplyForm" x-data="{ enabledCount: {{len .Items}} }"
   hx-post="/ui/guardrail-logs/refine/apply" hx-include="#guardrailFilterForm"
   hx-target="#guardrailLogsSection" hx-swap="outerHTML">
+  <input type="hidden" name="total_items" value="{{len .Items}}">
   <div class="dlg-body" style="padding-top:0.65rem;">
     {{if .Error}}
       <div class="sub-panel" style="border-color:var(--danger);background:var(--danger-bg);color:var(--danger);font-size:0.8rem;">{{.Error}}</div>
@@ -715,6 +718,7 @@
             x-data='{ checked: true, txt: {{jsonAttr $it.RefinedContent}} }'
             :style="checked ? '' : 'opacity:0.52'">
             <input type="hidden" name="item_{{$idx}}_id" value="{{$it.ID}}">
+            <input type="hidden" name="item_{{$idx}}_max_log_id" value="{{$it.MaxLogID}}">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:0.45rem;flex-wrap:wrap;">
               <label style="display:inline-flex;align-items:center;gap:0.42rem;cursor:pointer;flex-wrap:wrap;">
                 <input type="checkbox" name="item_idx" value="{{$idx}}" checked x-model="checked"
@@ -751,8 +755,9 @@
     <div style="display:flex;gap:0.4rem;">
       <button type="button" class="btn btn-sm" @click="$el.closest('dialog').close()">{{t .Lang "btn_cancel"}}</button>
       {{if .Items}}
-      <button type="submit" class="btn btn-primary btn-sm" id="btnApplyGuardrailRefine" :disabled="enabledCount < 1">
-        {{t .Lang "btn_apply_gr_refine"}} (<span x-text="enabledCount">{{len .Items}}</span>)
+      <button type="submit" class="btn btn-sm" :class="enabledCount > 0 ? 'btn-primary' : ''" id="btnApplyGuardrailRefine">
+        <span x-show="enabledCount > 0">{{t .Lang "btn_apply_gr_refine"}} (<span x-text="enabledCount">{{len .Items}}</span>)</span>
+        <span x-show="enabledCount === 0">{{t .Lang "btn_dismiss_gr_refine"}}</span>
       </button>
       {{end}}
     </div>

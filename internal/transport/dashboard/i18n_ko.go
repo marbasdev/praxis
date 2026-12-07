@@ -447,6 +447,8 @@ var koTranslations = map[string]string{
 	"gr_refine_empty":            "보강이 필요한 충돌 패턴이 없습니다 — 현재 활성 규칙 문구가 충분히 명확합니다.",
 	"gr_refine_orig_snippets":    "원본 규칙 · 차단 스니펫 보기",
 	"gr_refine_hits":             "회 차단",
-	"gr_refine_foot":             "선택한 항목만 원문 ID를 유지한 채 수정되며 활성 세션에 즉시 전달됩니다.",
+	"gr_refine_foot":             "체크한 항목은 원문을 갱신하고, 체크 해제한 항목은 현행 문구를 유지하며 이번 차단 이력을 스킵합니다.",
 	"btn_apply_gr_refine":        "선택 다듬기 반영",
+	"btn_dismiss_gr_refine":      "모두 현행 유지 (이력 스킵)",
+	"btn_gr_refine_row":          "다듬기",
 }

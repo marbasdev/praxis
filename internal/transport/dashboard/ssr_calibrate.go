@@ -379,9 +379,13 @@ func registerSSRCalibrateRoutes(mux *http.ServeMux, d Deps) {
 		ctx := r.Context()
 		q := r.URL.Query()
 		sc := strings.TrimSpace(domain.FirstNonEmpty(q.Get("refine_scope"), q.Get("gr_scope"), q.Get("scope")))
+		ruleID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("rule_id")), 10, 64)
+		logID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("log_id")), 10, 64)
 		writeHTMLTemplate(w, "modal_guardrail_refine", ssrGuardrailRefineModalData{
 			Lang:   lang,
 			Scope:  sc,
+			RuleID: ruleID,
+			LogID:  logID,
 			Scopes: resolveKnownScopes(ctx, d, sc),
 		})
 	}))
@@ -390,10 +394,14 @@ func registerSSRCalibrateRoutes(mux *http.ServeMux, d Deps) {
 		lang := requestLang(r)
 		ctx := domain.WithAdminBypass(r.Context())
 		sc := strings.TrimSpace(domain.FirstNonEmpty(r.FormValue("refine_scope"), r.FormValue("gr_scope")))
-		items, srcLabel, err := d.Guardrail.SuggestRuleRefinements(ctx, sc)
+		ruleID, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("rule_id")), 10, 64)
+		logID, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("log_id")), 10, 64)
+		items, srcLabel, err := d.Guardrail.SuggestRuleRefinements(ctx, sc, ruleID, logID)
 		view := ssrGuardrailRefineModalData{
 			Lang:        lang,
 			Scope:       sc,
+			RuleID:      ruleID,
+			LogID:       logID,
 			SourceLabel: srcLabel,
 			Items:       items,
 		}
@@ -406,12 +414,14 @@ func registerSSRCalibrateRoutes(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/ui/guardrail-logs/refine/apply", postHX(func(w http.ResponseWriter, r *http.Request) {
 		lang := requestLang(r)
 		ctx := domain.WithAdminBypass(r.Context())
+		checkedSet := make(map[string]bool)
 		var items []domain.GuardrailRuleRefinement
 		for _, idxStr := range r.Form["item_idx"] {
 			idxStr = strings.TrimSpace(idxStr)
 			if idxStr == "" {
 				continue
 			}
+			checkedSet[idxStr] = true
 			id, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("item_"+idxStr+"_id")), 10, 64)
 			if err != nil || id <= 0 {
 				continue
@@ -425,15 +435,43 @@ func registerSSRCalibrateRoutes(mux *http.ServeMux, d Deps) {
 				RefinedContent: txt,
 			})
 		}
-		updated, err := d.Guardrail.ApplyRuleRefinements(ctx, items)
+		dismissed := make(map[int64]int64)
+		totalItems, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("total_items")))
+		for i := 0; i < totalItems; i++ {
+			idxStr := strconv.Itoa(i)
+			if checkedSet[idxStr] {
+				continue
+			}
+			id, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("item_"+idxStr+"_id")), 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			maxLogID, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("item_"+idxStr+"_max_log_id")), 10, 64)
+			dismissed[id] = maxLogID
+		}
+		updated, skipped, err := d.Guardrail.ApplyRuleRefinements(ctx, items, dismissed)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		toast := langText(lang,
-			fmt.Sprintf("Refined %d rule(s) from guardrail friction", updated),
-			fmt.Sprintf("차단 이력 분석 기반 규칙 %d건 다듬기 반영 완료", updated),
-		)
+		var toast string
+		switch {
+		case updated > 0 && skipped > 0:
+			toast = langText(lang,
+				fmt.Sprintf("Refined %d rule(s), kept %d as-is", updated, skipped),
+				fmt.Sprintf("규칙 %d건 다듬기 반영 · %d건 현행 유지(이력 스킵)", updated, skipped),
+			)
+		case updated == 0 && skipped > 0:
+			toast = langText(lang,
+				fmt.Sprintf("Kept %d rule(s) as-is (current friction logs dismissed)", skipped),
+				fmt.Sprintf("규칙 %d건 현행 유지 처리 완료 (현재 차단 이력 스킵)", skipped),
+			)
+		default:
+			toast = langText(lang,
+				fmt.Sprintf("Refined %d rule(s) from guardrail friction", updated),
+				fmt.Sprintf("차단 이력 분석 기반 규칙 %d건 다듬기 반영 완료", updated),
+			)
+		}
 		r.Form.Set("gr_page", "1")
 		grView, err := buildGuardrailLogsView(r.Context(), d, lang, r.Form, false)
 		if err != nil {

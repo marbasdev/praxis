@@ -97,6 +97,8 @@ func InitSchema(db *sql.DB) error {
 			confidence REAL NOT NULL,
 			pinned INTEGER NOT NULL DEFAULT 0,
 			superseded_by INTEGER,
+			replaces_text TEXT NOT NULL DEFAULT '',
+			refine_cursor_log_id INTEGER NOT NULL DEFAULT 0,
 			active INTEGER NOT NULL DEFAULT 1,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);
@@ -108,6 +110,7 @@ func InitSchema(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN sub_category TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN replaces_text TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN refine_cursor_log_id INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`UPDATE memories SET account = ? WHERE COALESCE(account, '') = ''`, domain.DefaultAccount())
 	_, _ = db.Exec(`
 		DROP TRIGGER IF EXISTS memories_ai;

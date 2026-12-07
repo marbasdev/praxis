@@ -219,6 +219,14 @@ func (s *Service) UpdateMemoryFull(ctx context.Context, id int64, rawScope, cate
 		pin = boolToInt(*pinned)
 	}
 	if err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if txt != curContent {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE memories
+				SET scope = ?, account = ?, category = ?, sub_category = ?, content = ?, pinned = ?,
+				    refine_cursor_log_id = COALESCE((SELECT MAX(id) FROM guardrail_logs), refine_cursor_log_id)
+				WHERE id = ?`, scope, acc, cat, sub, txt, pin, id)
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE memories SET scope = ?, account = ?, category = ?, sub_category = ?, content = ?, pinned = ? WHERE id = ?`, scope, acc, cat, sub, txt, pin, id)
 		return err
 	}); err != nil {
@@ -245,6 +253,45 @@ func (s *Service) UpdateMemoryFull(ctx context.Context, id int64, rawScope, cate
 		})
 	}
 	return nil
+}
+
+func (s *Service) AdvanceRefineCursors(ctx context.Context, cursors map[int64]int64) (int, error) {
+	if s == nil || s.db == nil || len(cursors) == 0 {
+		return 0, nil
+	}
+	var maxLogID int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM guardrail_logs`).Scan(&maxLogID)
+	advanced := 0
+	for id, targetCur := range cursors {
+		if id <= 0 {
+			continue
+		}
+		recScope, _, err := s.loadOwnedScope(ctx, id)
+		if err != nil {
+			return advanced, err
+		}
+		if err := domain.CanModifyScope(ctx, recScope); err != nil {
+			return advanced, err
+		}
+		cur := targetCur
+		if maxLogID > cur {
+			cur = maxLogID
+		}
+		if cur <= 0 {
+			continue
+		}
+		res, err := s.db.ExecContext(ctx, `
+			UPDATE memories
+			SET refine_cursor_log_id = CASE WHEN COALESCE(refine_cursor_log_id, 0) < ? THEN ? ELSE refine_cursor_log_id END
+			WHERE id = ? AND active = 1`, cur, cur, id)
+		if err != nil {
+			return advanced, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			advanced++
+		}
+	}
+	return advanced, nil
 }
 
 func (s *Service) UpdateMemoryAccount(ctx context.Context, id int64, rawAccount string) error {

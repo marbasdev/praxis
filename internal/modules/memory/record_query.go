@@ -10,7 +10,7 @@ import (
 	"praxis/internal/domain"
 )
 
-const recordSelectColumns = `m.id, m.scope, COALESCE(m.account, ''), m.category, COALESCE(m.sub_category, ''), m.tags, m.content, m.confidence, m.pinned, m.active, m.superseded_by, COALESCE(m.replaces_text, ''), COALESCE(m.created_at, '')`
+const recordSelectColumns = `m.id, m.scope, COALESCE(m.account, ''), m.category, COALESCE(m.sub_category, ''), m.tags, m.content, m.confidence, m.pinned, m.active, m.superseded_by, COALESCE(m.replaces_text, ''), COALESCE(m.refine_cursor_log_id, 0), COALESCE(m.created_at, '')`
 
 func escapeSQLLike(raw string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
@@ -162,7 +162,7 @@ func scanMemoryRecordRows(rows *sql.Rows) ([]domain.MemoryRecord, error) {
 		var tagStr, repText string
 		var pin, act int
 		var sup sql.NullInt64
-		if err := rows.Scan(&r.ID, &r.Scope, &r.Account, &r.Category, &r.SubCategory, &tagStr, &r.Content, &r.Confidence, &pin, &act, &sup, &repText, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Scope, &r.Account, &r.Category, &r.SubCategory, &tagStr, &r.Content, &r.Confidence, &pin, &act, &sup, &repText, &r.RefineCursorLogID, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.Tags = parseTagStr(tagStr)

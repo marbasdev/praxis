@@ -369,11 +369,7 @@ func checkDoctorGitScope(ctx context.Context) DoctorCheck {
 		}
 	}
 
-	hookStatus := "not installed"
-	preCommitHook := filepath.Join(root, ".git", "hooks", "pre-commit")
-	if b, err := os.ReadFile(preCommitHook); err == nil && strings.Contains(string(b), "praxis") {
-		hookStatus = "installed"
-	}
+	hookStatus := git.InspectPreCommitHook(ctx, root)
 
 	teamRulesNote := ""
 	teamRulesPath := filepath.Join(root, ".praxis", "TEAM_RULES.md")

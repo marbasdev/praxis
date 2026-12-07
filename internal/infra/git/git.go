@@ -2,6 +2,8 @@ package git
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -394,4 +396,218 @@ func CleanCommitSubject(subject string) string {
 		}
 	}
 	return s
+}
+
+type PreCommitStatus string
+
+const (
+	PreCommitNotRepo          PreCommitStatus = "not_repo"
+	PreCommitInstalled        PreCommitStatus = "installed"
+	PreCommitAlreadyInstalled PreCommitStatus = "already_installed"
+	PreCommitCustomBlocked    PreCommitStatus = "custom_blocked"
+	PreCommitError            PreCommitStatus = "error"
+)
+
+type PreCommitEnsureResult struct {
+	Status   PreCommitStatus
+	HookPath string
+	Reason   string
+}
+
+func ShellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func resolveHooksDir(ctx context.Context, root string) (hooksDir string, customHooksPath string) {
+	if hp, err := Run(ctx, root, "config", "--get", "core.hooksPath"); err == nil && strings.TrimSpace(hp) != "" {
+		raw := strings.TrimSpace(hp)
+		dir := raw
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		return filepath.Clean(dir), raw
+	}
+	dotGit := filepath.Join(root, ".git")
+	if info, err := os.Stat(dotGit); err == nil && !info.IsDir() {
+		if wt, werr := Run(ctx, root, "rev-parse", "--git-path", "hooks"); werr == nil && strings.TrimSpace(wt) != "" {
+			dir := strings.TrimSpace(wt)
+			if !filepath.IsAbs(dir) {
+				dir = filepath.Join(root, dir)
+			}
+			return filepath.Clean(dir), ""
+		}
+	}
+	return filepath.Join(root, ".git", "hooks"), ""
+}
+
+func writeHookScriptAtomically(hookPath, script string) error {
+	dir := filepath.Dir(hookPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".praxis-hook-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(script); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o755)
+	if err := os.Rename(tmpName, hookPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func buildPreCommitScript(exePath, dbPath string) string {
+	return fmt.Sprintf("#!/usr/bin/env bash\n# Managed by praxis\nexport PRAXIS_DB_PATH=%s\nexec %s -hook git-precommit\n",
+		ShellSingleQuote(dbPath),
+		ShellSingleQuote(exePath),
+	)
+}
+
+func InspectPreCommitHook(ctx context.Context, repoDir string) string {
+	root := ResolveRoot(repoDir)
+	if root == "" {
+		return "not installed"
+	}
+	hooksDir, customHP := resolveHooksDir(ctx, root)
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	if info, lerr := os.Lstat(hookPath); lerr == nil {
+		if (info.Mode() & os.ModeSymlink) != 0 {
+			return "custom (symlink)"
+		}
+		if b, err := os.ReadFile(hookPath); err == nil {
+			if strings.Contains(string(b), "praxis") {
+				return "installed"
+			}
+			if customHP != "" {
+				return fmt.Sprintf("custom (core.hooksPath=%s)", customHP)
+			}
+			return "custom"
+		}
+	}
+	if customHP != "" {
+		return fmt.Sprintf("custom (core.hooksPath=%s)", customHP)
+	}
+	return "not installed"
+}
+
+func EnsurePreCommitHook(ctx context.Context, repoDir, exePath, dbPath string) PreCommitEnsureResult {
+	root := ResolveRoot(repoDir)
+	if root == "" {
+		return PreCommitEnsureResult{Status: PreCommitNotRepo}
+	}
+	hooksDir, customHP := resolveHooksDir(ctx, root)
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	if customHP != "" {
+		if b, err := os.ReadFile(hookPath); err == nil && strings.Contains(string(b), "praxis") {
+			return PreCommitEnsureResult{Status: PreCommitAlreadyInstalled, HookPath: hookPath}
+		}
+		return PreCommitEnsureResult{
+			Status:   PreCommitCustomBlocked,
+			HookPath: hookPath,
+			Reason:   fmt.Sprintf("custom core.hooksPath (%s) is active", customHP),
+		}
+	}
+
+	info, lerr := os.Lstat(hookPath)
+	if lerr == nil {
+		if (info.Mode() & os.ModeSymlink) != 0 {
+			return PreCommitEnsureResult{
+				Status:   PreCommitCustomBlocked,
+				HookPath: hookPath,
+				Reason:   fmt.Sprintf("symlink pre-commit hook exists at %s", hookPath),
+			}
+		}
+		existing, rerr := os.ReadFile(hookPath)
+		if rerr != nil {
+			return PreCommitEnsureResult{Status: PreCommitError, HookPath: hookPath, Reason: rerr.Error()}
+		}
+		if strings.Contains(string(existing), "praxis") {
+			return PreCommitEnsureResult{Status: PreCommitAlreadyInstalled, HookPath: hookPath}
+		}
+		return PreCommitEnsureResult{
+			Status:   PreCommitCustomBlocked,
+			HookPath: hookPath,
+			Reason:   fmt.Sprintf("custom pre-commit hook exists at %s", hookPath),
+		}
+	}
+	if !errors.Is(lerr, os.ErrNotExist) {
+		return PreCommitEnsureResult{Status: PreCommitError, HookPath: hookPath, Reason: lerr.Error()}
+	}
+	if strings.TrimSpace(exePath) == "" || strings.TrimSpace(dbPath) == "" {
+		return PreCommitEnsureResult{Status: PreCommitError, HookPath: hookPath, Reason: "missing praxis executable or DB path"}
+	}
+	if err := writeHookScriptAtomically(hookPath, buildPreCommitScript(exePath, dbPath)); err != nil {
+		return PreCommitEnsureResult{Status: PreCommitError, HookPath: hookPath, Reason: err.Error()}
+	}
+	return PreCommitEnsureResult{Status: PreCommitInstalled, HookPath: hookPath}
+}
+
+func InstallPreCommitHook(ctx context.Context, wd, exePath, dbPath string) (string, error) {
+	root := ResolveRoot(wd)
+	if root == "" {
+		return "", fmt.Errorf("not inside a Git repository: %s", wd)
+	}
+	hooksDir, customHP := resolveHooksDir(ctx, root)
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	if customHP != "" {
+		if b, err := os.ReadFile(hookPath); err == nil && strings.Contains(string(b), "praxis") {
+			return hookPath, nil
+		}
+		return "", fmt.Errorf("custom core.hooksPath (%s) is active at %s (append '%s -hook git-precommit' to %s manually)", customHP, root, ShellSingleQuote(exePath), hookPath)
+	}
+	if info, lerr := os.Lstat(hookPath); lerr == nil && (info.Mode()&os.ModeSymlink) != 0 {
+		return "", fmt.Errorf("refusing to overwrite symlink pre-commit hook at %s", hookPath)
+	}
+	if existing, err := os.ReadFile(hookPath); err == nil && !strings.Contains(string(existing), "praxis") {
+		return "", fmt.Errorf("existing pre-commit hook found at %s (refusing to overwrite non-praxis hook)", hookPath)
+	}
+	if err := writeHookScriptAtomically(hookPath, buildPreCommitScript(exePath, dbPath)); err != nil {
+		return "", err
+	}
+	return hookPath, nil
+}
+
+func UninstallPreCommitHook(ctx context.Context, wd string) (string, bool, error) {
+	root := ResolveRoot(wd)
+	if root == "" {
+		return "", false, fmt.Errorf("not inside a Git repository: %s", wd)
+	}
+	hooksDir, _ := resolveHooksDir(ctx, root)
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	info, lerr := os.Lstat(hookPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return hookPath, false, nil
+		}
+		return "", false, lerr
+	}
+	if (info.Mode() & os.ModeSymlink) != 0 {
+		return "", false, fmt.Errorf("refusing to remove symlink pre-commit hook at %s", hookPath)
+	}
+	existing, err := os.ReadFile(hookPath)
+	if err != nil {
+		return "", false, err
+	}
+	if !strings.Contains(string(existing), "Managed by praxis") {
+		return "", false, fmt.Errorf("existing pre-commit hook at %s is not managed by praxis (refusing to remove)", hookPath)
+	}
+	if err := os.Remove(hookPath); err != nil {
+		return "", false, err
+	}
+	return hookPath, true, nil
 }

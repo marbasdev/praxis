@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,7 @@ type Service struct {
 	router             *router.Router
 	bus                *eventbus.Bus
 	lastRetentionSweep atomic.Int64
+	preCommitChecked   sync.Map
 }
 
 func New(mem *memory.Service, prog *progress.Service) *Service {

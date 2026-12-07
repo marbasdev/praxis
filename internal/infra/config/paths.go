@@ -8,11 +8,53 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"praxis/internal/domain"
 )
+
+func ResolveSelfOrLauncherBinary() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	resolved := exe
+	if r, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		resolved = r
+	}
+	if abs, aerr := filepath.Abs(resolved); aerr == nil {
+		resolved = abs
+	}
+	base := filepath.Base(resolved)
+	if strings.HasPrefix(strings.ToLower(base), "praxis-") {
+		stableName := "praxis"
+		if runtime.GOOS == "windows" && strings.HasSuffix(strings.ToLower(base), ".exe") {
+			stableName = "praxis.exe"
+		}
+		candidate := filepath.Join(filepath.Dir(resolved), stableName)
+		if info, serr := os.Stat(candidate); serr == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return resolved, nil
+}
+
+func ResolvePraxisExecutable() string {
+	resolved, err := ResolveSelfOrLauncherBinary()
+	if err != nil || strings.TrimSpace(resolved) == "" {
+		return ""
+	}
+	name := strings.ToLower(filepath.Base(resolved))
+	name = strings.TrimSuffix(name, ".exe")
+	if name == "praxis" || strings.HasPrefix(name, "praxis-") {
+		if info, serr := os.Stat(resolved); serr == nil && !info.IsDir() {
+			return resolved
+		}
+	}
+	return ""
+}
 
 func IsPersistentDBPath(dbPath string) bool {
 	p := strings.TrimSpace(dbPath)

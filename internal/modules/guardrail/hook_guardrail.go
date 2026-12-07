@@ -33,6 +33,7 @@ func (s *Service) rememberRepo(ctx context.Context, scope, repoDir string) {
 
 func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, scope, repoDir, rootDir, sid string) (string, int, error) {
 	s.rememberRepo(ctx, scope, repoDir)
+	_ = s.EnsureRepoPreCommitHook(ctx, sid, scope, repoDir, false)
 	if s.rp != nil && strings.HasPrefix(scope, "project:") {
 		_, _ = s.rp.SyncTurnNotice(ctx, scope, repoDir)
 	}

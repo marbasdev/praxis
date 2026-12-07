@@ -355,11 +355,12 @@ func (s *Service) collectTargetContext(
 	}
 	localCancel()
 
-	var rpConflictMsg, syncMsg, onboardMsg string
+	var rpConflictMsg, syncMsg, onboardMsg, hookMsg string
 	if s.rp != nil && strings.HasPrefix(t.Scope, "project:") {
 		rpConflictMsg, _ = s.rp.SyncTurnNotice(ctx, t.Scope, t.RepoDir)
 		rpConflictMsg = strings.TrimSpace(rpConflictMsg)
 	}
+	hookMsg = s.EnsureRepoPreCommitHook(ctx, sid, t.Scope, t.RepoDir, true)
 	autoGitSync := s.mem.IsAutoGitSyncEnabled()
 	if !autoGitSync && s.prog != nil {
 		if clientCtx != nil && len(clientCtx.GitCommitsByScope[t.Scope]) > 0 {
@@ -390,7 +391,7 @@ func (s *Service) collectTargetContext(
 	}
 	if err != nil {
 		var fallbackParts []string
-		for _, m := range []string{rpConflictMsg, partialMsg} {
+		for _, m := range []string{rpConflictMsg, hookMsg, partialMsg} {
 			if m != "" {
 				fallbackParts = append(fallbackParts, m)
 			}
@@ -405,7 +406,7 @@ func (s *Service) collectTargetContext(
 	hasNew := !strings.HasPrefix(qOut, "No new memories") &&
 		!strings.HasPrefix(qOut, "No active") &&
 		!strings.HasPrefix(qOut, "No relevant memories")
-	hasSync := syncMsg != "" || rpConflictMsg != "" || onboardMsg != "" || partialMsg != ""
+	hasSync := syncMsg != "" || rpConflictMsg != "" || onboardMsg != "" || partialMsg != "" || hookMsg != ""
 
 	var parts []string
 	if hasNew || (isStart && totalTargets == 1) {
@@ -413,7 +414,7 @@ func (s *Service) collectTargetContext(
 	} else if isStart && totalTargets > 1 && !strings.HasPrefix(qOut, "No active memories") {
 		parts = append(parts, fmt.Sprintf("### Scope `%s`\n%s", t.Scope, qOut))
 	}
-	for _, msg := range []string{rpConflictMsg, syncMsg, onboardMsg, partialMsg} {
+	for _, msg := range []string{rpConflictMsg, syncMsg, hookMsg, onboardMsg, partialMsg} {
 		if msg != "" {
 			parts = append(parts, msg)
 		}

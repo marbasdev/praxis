@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,34 +19,6 @@ type installOptions struct {
 	project    bool
 	configPath string
 	uninstall  bool
-}
-
-func resolveSelfBinary() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	resolved := exe
-	if r, rerr := filepath.EvalSymlinks(exe); rerr == nil {
-		resolved = r
-	}
-	if abs, aerr := filepath.Abs(resolved); aerr == nil {
-		resolved = abs
-	}
-	base := filepath.Base(resolved)
-	// Prefer the unversioned launcher link (~/.praxis/bin/praxis) so upgrades that prune
-	// old praxis-<version> binaries never break registered MCP configs or git hooks.
-	if strings.HasPrefix(base, "praxis-") {
-		stableName := "praxis"
-		if runtime.GOOS == "windows" && strings.HasSuffix(strings.ToLower(base), ".exe") {
-			stableName = "praxis.exe"
-		}
-		candidate := filepath.Join(filepath.Dir(resolved), stableName)
-		if info, serr := os.Stat(candidate); serr == nil && !info.IsDir() {
-			return candidate, nil
-		}
-	}
-	return resolved, nil
 }
 
 func runInstallCLI(args []string, uninstall bool) int {
@@ -98,7 +71,7 @@ func applyInstallTarget(rawTarget string, opts installOptions) error {
 		if opts.uninstall {
 			return uninstallGitHook()
 		}
-		exePath, err := resolveSelfBinary()
+		exePath, err := config.ResolveSelfOrLauncherBinary()
 		if err != nil {
 			return fmt.Errorf("resolve executable path: %w", err)
 		}
@@ -115,7 +88,7 @@ func applyInstallTarget(rawTarget string, opts installOptions) error {
 		if opts.uninstall {
 			return uninstallFreehand(cfgPath)
 		}
-		exePath, err := resolveSelfBinary()
+		exePath, err := config.ResolveSelfOrLauncherBinary()
 		if err != nil {
 			return fmt.Errorf("resolve executable path: %w", err)
 		}
@@ -133,7 +106,7 @@ func applyInstallTarget(rawTarget string, opts installOptions) error {
 		if opts.uninstall {
 			return uninstallMCPServerEntry(cfgPath)
 		}
-		exePath, err := resolveSelfBinary()
+		exePath, err := config.ResolveSelfOrLauncherBinary()
 		if err != nil {
 			return fmt.Errorf("resolve executable path: %w", err)
 		}
@@ -346,10 +319,6 @@ func uninstallMCPServerEntry(cfgPath string) error {
 	return nil
 }
 
-func shellSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
-}
-
 const (
 	freehandAgentsStartMarker = "<!-- praxis:start -->"
 	freehandAgentsEndMarker   = "<!-- praxis:end -->"
@@ -379,7 +348,7 @@ func formatFreehandHookCommand(exePath string) string {
 	if runtime.GOOS == "windows" {
 		return `"` + strings.ReplaceAll(exePath, `"`, `\"`) + `" -hook freehand-pretool`
 	}
-	return shellSingleQuote(exePath) + " -hook freehand-pretool"
+	return git.ShellSingleQuote(exePath) + " -hook freehand-pretool"
 }
 
 func isFreehandPraxisHookEntry(item any) bool {
@@ -651,10 +620,6 @@ func installGitHook(exePath, home string) error {
 	if err != nil {
 		return err
 	}
-	root := git.ResolveRoot(wd)
-	if root == "" {
-		return fmt.Errorf("not inside a Git repository: %s", wd)
-	}
 	dbPath := strings.TrimSpace(os.Getenv("PRAXIS_DB_PATH"))
 	if dbPath == "" {
 		dataDir := config.DefaultDataDir()
@@ -663,22 +628,8 @@ func installGitHook(exePath, home string) error {
 		}
 		dbPath = filepath.Join(dataDir, "memories.db")
 	}
-
-	hookPath := filepath.Join(root, ".git", "hooks", "pre-commit")
-	if info, lerr := os.Lstat(hookPath); lerr == nil && (info.Mode()&os.ModeSymlink) != 0 {
-		return fmt.Errorf("refusing to overwrite symlink pre-commit hook at %s", hookPath)
-	}
-	if existing, err := os.ReadFile(hookPath); err == nil && !strings.Contains(string(existing), "praxis") {
-		return fmt.Errorf("existing pre-commit hook found at %s (refusing to overwrite non-praxis hook)", hookPath)
-	}
-	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
-		return err
-	}
-	script := fmt.Sprintf("#!/usr/bin/env bash\n# Managed by praxis\nexport PRAXIS_DB_PATH=%s\nexec %s -hook git-precommit\n",
-		shellSingleQuote(dbPath),
-		shellSingleQuote(exePath),
-	)
-	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
+	hookPath, err := git.InstallPreCommitHook(context.Background(), wd, exePath, dbPath)
+	if err != nil {
 		return err
 	}
 	fmt.Printf("[ok] Installed Git pre-commit guardrail hook at %s\n", hookPath)
@@ -690,31 +641,13 @@ func uninstallGitHook() error {
 	if err != nil {
 		return err
 	}
-	root := git.ResolveRoot(wd)
-	if root == "" {
-		return fmt.Errorf("not inside a Git repository: %s", wd)
-	}
-	hookPath := filepath.Join(root, ".git", "hooks", "pre-commit")
-	info, lerr := os.Lstat(hookPath)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			fmt.Printf("[ok] Git pre-commit hook already absent at %s\n", hookPath)
-			return nil
-		}
-		return lerr
-	}
-	if (info.Mode() & os.ModeSymlink) != 0 {
-		return fmt.Errorf("refusing to remove symlink pre-commit hook at %s", hookPath)
-	}
-	existing, err := os.ReadFile(hookPath)
+	hookPath, removed, err := git.UninstallPreCommitHook(context.Background(), wd)
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(string(existing), "Managed by praxis") {
-		return fmt.Errorf("existing pre-commit hook at %s is not managed by praxis (refusing to remove)", hookPath)
-	}
-	if err := os.Remove(hookPath); err != nil {
-		return err
+	if !removed {
+		fmt.Printf("[ok] Git pre-commit hook already absent at %s\n", hookPath)
+		return nil
 	}
 	fmt.Printf("[ok] Removed Git pre-commit guardrail hook at %s\n", hookPath)
 	return nil

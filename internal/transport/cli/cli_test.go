@@ -484,6 +484,49 @@ func TestSingleBinaryInstallersAndEmbeddedMCPResource(t *testing.T) {
 	if !strings.Contains(promptLine, "Golden Filter") {
 		t.Fatalf("expected prompts/get memory-curator to return playbook text, got: %s", promptLine)
 	}
+
+	autoRepo := filepath.Join(tmp, "auto-hook-repo")
+	testkit.RunGit(t, tmp, "init", autoRepo)
+	callQueryRPC := func(id int, rPath, sid string) string {
+		reqObj := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "query_project_memory",
+				"arguments": map[string]any{
+					"current_task": "check repo setup",
+					"repo_path":    rPath,
+					"session_id":   sid,
+				},
+			},
+		}
+		b, _ := json.Marshal(reqObj)
+		return sendRPC(string(b))
+	}
+	autoResp := callQueryRPC(4, autoRepo, "sess-auto")
+	if strings.Contains(autoResp, "PRAXIS GIT HOOK NOTICE") {
+		t.Fatalf("unexpected hook notice on clean repo: %s", autoResp)
+	}
+	autoHookBytes, err := os.ReadFile(filepath.Join(autoRepo, ".git", "hooks", "pre-commit"))
+	if err != nil || !strings.Contains(string(autoHookBytes), "Managed by praxis") {
+		t.Fatalf("expected query_project_memory to auto-install pre-commit hook, err=%v body=%q", err, string(autoHookBytes))
+	}
+
+	huskyRepo := filepath.Join(tmp, "husky-repo")
+	testkit.RunGit(t, tmp, "init", huskyRepo)
+	testkit.RunGit(t, huskyRepo, "config", "core.hooksPath", ".husky")
+	huskyResp1 := callQueryRPC(5, huskyRepo, "sess-husky")
+	if !strings.Contains(huskyResp1, "PRAXIS GIT HOOK NOTICE") || !strings.Contains(huskyResp1, ".husky") {
+		t.Fatalf("expected one-time core.hooksPath notice on first query, got: %s", huskyResp1)
+	}
+	if _, err := os.Stat(filepath.Join(huskyRepo, ".husky", "pre-commit")); !os.IsNotExist(err) {
+		t.Fatalf("expected .husky/pre-commit not to be auto-created")
+	}
+	huskyResp2 := callQueryRPC(6, huskyRepo, "sess-husky")
+	if strings.Contains(huskyResp2, "PRAXIS GIT HOOK NOTICE") {
+		t.Fatalf("expected hook notice not to repeat in same session, got: %s", huskyResp2)
+	}
 }
 
 func packageBinaryTarGz(t *testing.T, binBytes []byte) ([]byte, string) {

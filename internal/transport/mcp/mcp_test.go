@@ -162,7 +162,7 @@ func TestMCPToolHandlersRoundtrip(t *testing.T) {
 	scope := "project:mcptest"
 
 	commitFn := handleCommitTool(deps.Memory, deps.Progress, resolver)
-	queryFn := handleQueryTool(deps.Memory, deps.Progress, deps.RulePack, resolver)
+	queryFn := handleQueryTool(deps.Memory, deps.Progress, deps.RulePack, deps.Guardrail, resolver)
 	verifyFn := handleVerifyTool(deps.Guardrail, deps.Progress, resolver)
 	manageFn := handleManageTool(deps.Memory, deps.Guardrail, deps.Progress, resolver)
 	progressFn := handleProgressTool(deps.Progress, resolver)

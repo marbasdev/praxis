@@ -158,7 +158,7 @@ func RegisterTools(srv *server.MCPServer, deps Deps, resolver *ScopeResolver) {
 		mcp.WithString("repo_path", mcp.Description("Git repository path (auto-detected if omitted).")),
 		mcp.WithString("session_id", mcp.Description("Session ID to isolate delta deduplication.")),
 		mcp.WithBoolean("refresh", mcp.Description("Re-fetch active memories after compaction.")),
-	), handleQueryTool(deps.Memory, deps.Progress, deps.RulePack, resolver))
+	), handleQueryTool(deps.Memory, deps.Progress, deps.RulePack, deps.Guardrail, resolver))
 
 	srv.AddTool(mcp.NewTool("commit_memory",
 		mcp.WithDescription("Evaluate and store rules/decisions via System 1 Gatekeeper (commit, 1:N overwrite, or skip), optionally advancing synced_commit."),
@@ -212,7 +212,7 @@ func RegisterTools(srv *server.MCPServer, deps Deps, resolver *ScopeResolver) {
 	registerTeamRuleTool(srv, deps, resolver)
 }
 
-func handleQueryTool(mem *memory.Service, prog *progress.Service, rp *rulepack.Service, resolver *ScopeResolver) server.ToolHandlerFunc {
+func handleQueryTool(mem *memory.Service, prog *progress.Service, rp *rulepack.Service, gr *guardrail.Service, resolver *ScopeResolver) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		ctx, sid, sc, repoDir := resolveMCPRequest(ctx, req, resolver, prog, true)
 		if explicitSID := trimmedArg(req, "session_id"); explicitSID != "" {
@@ -222,6 +222,10 @@ func handleQueryTool(mem *memory.Service, prog *progress.Service, rp *rulepack.S
 		rpNotice := ""
 		if rp != nil && strings.HasPrefix(sc, "project:") {
 			rpNotice, _ = rp.SyncTurnNotice(ctx, sc, repoDir)
+		}
+		hookNotice := ""
+		if gr != nil && strings.HasPrefix(sc, "project:") {
+			hookNotice = gr.EnsureRepoPreCommitHook(ctx, sid, sc, repoDir, true)
 		}
 		syncHint := ""
 		if os.Getenv("PRAXIS_GIT_SYNC") == "1" || os.Getenv("PRAXIS_AUTO_GIT_SYNC") == "1" {
@@ -242,6 +246,9 @@ func handleQueryTool(mem *memory.Service, prog *progress.Service, rp *rulepack.S
 		}
 		if syncHint != "" {
 			out += "\n" + syncHint
+		}
+		if hookNotice != "" {
+			out += "\n" + hookNotice
 		}
 		return mcpResult(out, nil)
 	}

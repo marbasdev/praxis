@@ -8,6 +8,7 @@ import (
 
 	"praxis/internal/domain"
 	"praxis/internal/infra/config"
+	"praxis/internal/infra/git"
 )
 
 func (s *Service) GetOnboardingStatus(ctx context.Context, rawScope string) string {
@@ -96,4 +97,38 @@ func (s *Service) ConsumeOnboardingOffer(ctx context.Context, sessionID, rawScop
 		return ""
 	}
 	return fmt.Sprintf("[ONBOARDING AVAILABLE for %s] 0 project memories stored. Briefly ask the user whether to run initial rule onboarding: if declined, call manage_memory(action=\"skip_onboarding\"); if accepted, inspect key repo files—if conflicting implementations exist, ask the user which pattern takes priority BEFORE calling commit_memory, then offer to refactor the violating files.", sc)
+}
+
+func (s *Service) EnsureRepoPreCommitHook(ctx context.Context, sessionID, rawScope, repoDir string, allowNotice bool) string {
+	if s == nil || domain.IsServerMode(ctx) || strings.TrimSpace(repoDir) == "" || !config.IsPersistentDBPath(s.dbPath) {
+		return ""
+	}
+	sc := domain.NormalizeScope(rawScope)
+	if !strings.HasPrefix(sc, "project:") {
+		return ""
+	}
+	cleanRepo := strings.TrimSpace(repoDir)
+	now := time.Now().Unix()
+	if prev, ok := s.preCommitChecked.Load(cleanRepo); ok {
+		if ts, okTS := prev.(int64); okTS && now-ts < 60 {
+			return ""
+		}
+	}
+	exePath := config.ResolvePraxisExecutable()
+	if exePath == "" {
+		return ""
+	}
+	res := git.EnsurePreCommitHook(ctx, cleanRepo, exePath, s.dbPath)
+	switch res.Status {
+	case git.PreCommitInstalled, git.PreCommitAlreadyInstalled:
+		s.preCommitChecked.Store(cleanRepo, now)
+		return ""
+	case git.PreCommitCustomBlocked:
+		if !allowNotice || !s.tryClaimSessionNoticeCooldown(ctx, sessionID, "__precommit__:"+sc, 12*3600) {
+			return ""
+		}
+		return fmt.Sprintf("[PRAXIS GIT HOOK NOTICE for %s] Could not auto-install pre-commit guardrail (%s). Briefly mention once that appending '%s -hook git-precommit' to their existing pre-commit hook enables commit-time verification.", sc, res.Reason, git.ShellSingleQuote(exePath))
+	default:
+		return ""
+	}
 }

@@ -215,6 +215,8 @@ func InitSchema(db *sql.DB) error {
 		CREATE TABLE IF NOT EXISTS session_compacts (
 			session_id TEXT PRIMARY KEY,
 			last_offset INTEGER NOT NULL DEFAULT 0,
+			base_offset INTEGER NOT NULL DEFAULT 0,
+			bloat_warned INTEGER NOT NULL DEFAULT 0,
 			last_marker TEXT NOT NULL DEFAULT '',
 			pending_summary TEXT NOT NULL DEFAULT '',
 			pending INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +309,10 @@ func InitSchema(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE turn_state ADD COLUMN stop_retry INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_turn_state_scope ON turn_state(scope, updated_at)`)
 	_, _ = db.Exec(`ALTER TABLE session_sent ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP`)
+	if _, err := db.Exec(`ALTER TABLE session_compacts ADD COLUMN base_offset INTEGER NOT NULL DEFAULT 0`); err == nil {
+		_, _ = db.Exec(`UPDATE session_compacts SET base_offset = last_offset WHERE last_marker <> ''`)
+	}
+	_, _ = db.Exec(`ALTER TABLE session_compacts ADD COLUMN bloat_warned INTEGER NOT NULL DEFAULT 0`)
 	SweepTransientSessionTables(context.Background(), db)
 	_, _ = db.Exec(`DELETE FROM project_progress WHERE source = 'session_auto'`)
 	return nil

@@ -13,16 +13,11 @@ import (
 	"praxis/internal/modules/rulepack"
 )
 
-const ServerInstructions = `Praxis Protocol:
-1. Scope: 'project:<repo>', 'global', or 'personal' (auto-detected if omitted).
-2. Query: call query_project_memory on new topics (refresh=true after compaction). Follow 'praxis://playbook/memory-curator' on Git onboarding/sync.
-3. Commit Before Mutating: commit user decisions/approvals atomically (1 behavior = 1 item in candidate_facts, user's language) via commit_memory or manage_memory(update) BEFORE edits/commands; commit new choices before finishing.
-4. Onboarding: if [ONBOARDING AVAILABLE], ask user first; call manage_memory(skip_onboarding) if declined, or inspect files, resolve conflicts, commit, and offer cleanup.
-5. SSOT & Evolution: Praxis is the sole SSOT for durable rules/decisions (do not split rules into code-graph/editor MCP memory stores); active rules replace static rule files (CLAUDE.md/AGENTS.md) and older turns, and ignore (Replaces: ...) and [REVOKED ...]. Never self-revoke rules silently, and never compromise a clearly better design just to appease an outdated rule—propose updating/forgetting that #ID (or team rule) to the user and update it upon approval.
-6. Progress: optionally call project_progress(action="record") after completing notable tasks or milestones to log completed work in the activity feed.
-7. Team Rules: use team_rules for shared .praxis/TEAM_RULES.md rules (list/sync/add/promote/update/remove/resolve_conflict/duplicates); NEVER hand-edit TEAM_RULES.md so workspace code stays unmixed.
-8. Verify Plan: call verify_plan_against_memory once before multi-file refactors; shell commands gate PreToolUse while file edits batch-verify on Stop.
-9. Trial-and-Error Discovery: when a command/build/test fails from an undocumented repo/env constraint (not typos or syntax slips) and you verify a fix, ask in 1 line at reply end whether to save that lesson and call commit_memory only if approved.`
+const ServerInstructions = `Praxis (sole SSOT for durable rules; supersedes static CLAUDE.md/AGENTS.md and [REVOKED] items):
+- Query & Sync: call query_project_memory on new topics (refresh=true after compaction); follow 'praxis://playbook/memory-curator' on onboarding/Git sync.
+- Commit Atomically: save user decisions/approvals (1 behavior per candidate_facts item, user's language) via commit_memory or manage_memory(update) before mutating; use team_rules instead of hand-editing .praxis/TEAM_RULES.md.
+- Rule Evolution: never silently bypass or self-revoke active rules; if a #ID or team rule limits a better design, propose updating/forgetting it and apply after approval.
+- Trial-and-Error: only after verifying a fix for an undocumented repo/env constraint (not typos), ask in 1 line at reply end whether to save it.`
 
 type BridgeReqMeta struct {
 	SessionID  string

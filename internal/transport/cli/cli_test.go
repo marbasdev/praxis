@@ -445,10 +445,16 @@ func TestSingleBinaryInstallersAndEmbeddedMCPResource(t *testing.T) {
 	if !strings.Contains(initLine, memory.PlaybookURI) {
 		t.Fatalf("expected serverInstructions in initialize response to reference %s, got: %s", memory.PlaybookURI, initLine)
 	}
-	for _, wantToken := range []string{"project_progress", "record", "Never self-revoke rules silently"} {
-		if !strings.Contains(initLine, wantToken) {
-			t.Fatalf("expected serverInstructions in initialize response to describe %q, got: %s", wantToken, initLine)
-		}
+	var initPayload struct {
+		Result struct {
+			Instructions string `json:"instructions"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(initLine), &initPayload); err != nil {
+		t.Fatalf("unmarshal initialize response: %v (%s)", err, initLine)
+	}
+	if initPayload.Result.Instructions != tmcp.ServerInstructions || !strings.Contains(initPayload.Result.Instructions, "self-revoke") {
+		t.Fatalf("unexpected serverInstructions in initialize response: %q", initPayload.Result.Instructions)
 	}
 
 	resLine := sendRPC(`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"praxis://playbook/memory-curator"}}`)

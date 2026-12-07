@@ -303,6 +303,12 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 		anySyncMsg = true
 		bodyParts = append(bodyParts, setupMsg)
 	}
+	if !isStart && !compacted && ev.Raw.InvocationNum == 0 && strings.TrimSpace(ev.Prompt) != "" {
+		if activeBytes := s.mem.ConsumeTranscriptBloatHint(ctx, sid); activeBytes > 0 {
+			anySyncMsg = true
+			bodyParts = append(bodyParts, fmt.Sprintf("[SESSION CONTEXT LARGE (~%d KB active)] Briefly mention in 1 line at the end of your reply that running /compact or starting a fresh session will reduce token cost and latency.", activeBytes/1024))
+		}
+	}
 	if !isStart && engineReady && allTargetsOK && strings.TrimSpace(ev.Prompt) != "" {
 		s.mem.RecordMidTurnContextStamp(ctx, sid, ev.Prompt, stateSig)
 	}

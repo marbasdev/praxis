@@ -16,8 +16,8 @@ flowchart LR
 | Subsystem | How It Works | Key State & Endpoints |
 | :--- | :--- | :--- |
 | **Unified Daemon & Team Server** | Auto-spawns on first MCP/hook call locally; `praxis serve` runs an authenticated multi-user server with concurrent SQLite `WAL` reads and SSE domain push. | `/mcp`, `/healthz`, `/api/daemon/{status,mcp,hook,export,import}`, `/api/events` |
-| **Write Gate & Bundles** | Drops transient chatter, atomically retires conflicting rules (`1:N`), and exports/imports portable JSON bundles (`praxis.bundle.v1`) with AI merge. | `memories` (`pinned`, lineage `superseded_by`) |
-| **Session Delta & KV Prefix** | Skips already-delivered rules (`0` eval on repeat turns) and evaluates unsent rules in `TEAM > project:* > global > personal` order to maximize KV cache hits. | `session_sent`, `session_updates`, `session_compacts` (bounded at `256` sessions) |
+| **Write Gate & Bundles** | Drops transient chatter and generic platitudes via a 3D specificity rubric, atomically retires conflicting rules (`1:N`), and exports/imports portable JSON bundles (`praxis.bundle.v1`) with AI merge. | `memories` (`pinned`, `superseded_by`, `refine_cursor_log_id`) |
+| **Session Delta & KV Prefix** | Skips already-delivered rules (`0` eval on repeat turns), evaluates unsent rules in `TEAM > project:* > global > personal` order for KV cache hits, and emits a one-time `/compact` hint on active-window bloat. | `session_sent`, `session_updates`, `session_compacts` (bounded at `256` sessions) |
 | **Per-Task Model Routing** | Routes fast judgment (`relevance`, `mutation`, `verify`, `calibrate`) to `0`-output-token engines and synthesis (`consolidate`, `progress`, `taxonomy`) to companion models. | 7 `EvalTask` routes, `eval_telemetry` metrics, `429`/`503` fallback |
 | **Auth & 4-Tier Isolation** | Authenticates via SHA-256 tokens (`prx_*`) and HMAC-SHA256 `HttpOnly` session/switcher cookies; shares team/project rules while isolating `global` & `personal` per account. | `users`, `internal_secrets`, in-memory `.praxis/TEAM_RULES.md` cache |
 
@@ -25,7 +25,7 @@ flowchart LR
 1. **Read-Only Bypass, SSOT Redirect & Pre-Mutate Gate (`PreToolUse`)**: Read-only native/MCP/graph-CLI tools (and unchanged mid-turn `PreInvocation` steps) pass with `0` inference calls; external MCP durable rule writes redirect to Praxis SSOT, and unsaved prompt rule changes pause mutations until memory is updated first.
 2. **Upfront Shell & Batch-Code Gate (`PreToolUse`)**: Irreversible shell commands, batch code (`REPL` · `run_workflow`), and plan checks are verified upfront—hard invariants block (`Deny`) immediately, while confirmation-gated rules check the transcript `(Assistant Proposal ↔ User Reply)` pair and delegate unconfirmed actions to native host approval prompts (`force_ask` · `ask`).
 3. **Zero-Stall Edit & Refactor Snapshots (`PreToolUse`)**: Native and external MCP file edits/refactors (`call_mcp_tool` · `mcp__*`) proceed without per-edit inference latency, snapshotting touched files and pre-refactor Git dirty baselines once in `turn_pending_edits`.
-4. **Turn-End Auto-Fix (`Stop`), Commit Gate & Rule Refinement**: Cumulative diffs are verified once per scope at turn end for self-correction (backed by `git-precommit`), and `guardrail_logs` friction can refine active rules on demand in the Web Console.
+4. **Turn-End Auto-Fix (`Stop`), Commit Gate & Rule Refinement**: Cumulative diffs are verified once per scope at turn end for self-correction (backed by auto-ensured `git-precommit` across `core.hooksPath` and worktrees), and cursor-tracked `guardrail_logs` friction refines active rules on demand in the Web Console.
 
 ---
 
@@ -50,13 +50,13 @@ flowchart LR
 ### CLI Commands
 | Command | Purpose |
 | :--- | :--- |
-| `praxis doctor [--json]` | End-to-end health check across binary, daemon, SQLite `WAL`, Git scope, inference engine, and remote server |
+| `praxis doctor [--json]` | End-to-end health check across binary, Antigravity & Claude Code plugin caches, daemon, SQLite `WAL`, Git scope, inference engine, and remote server |
 | `praxis daemon <subcmd>` | Manage local daemon: `status` · `start` · `stop` · `restart` · `logs` · `port [<daemon> <gguf> \| reset]` |
 | `praxis serve [--addr host:port]` | Run authenticated multi-user Team Server (prints initial `admin` token once on first boot) |
 | `praxis user <add\|list\|rotate\|disable>` | Create, list, rotate, or disable Team Server accounts (`--role admin\|member`) |
 | `praxis connect` / `disconnect` / `switch` | Attach to a Team Server (`--global` or `--repo .`), detach, or switch saved account profiles live |
 | `praxis push` / `export` / `import` | Migrate local rules to a server or export/import portable JSON bundles (`--scope`, `--all`, `--mode exact\|merge`, `--dry-run`) |
-| `praxis install\|uninstall <target>` | Non-destructively register/remove `cursor` (`--project`), `windsurf`, `claude-desktop`, `mcp --config <path>`, or `git-hook` |
+| `praxis install\|uninstall <target>` | Non-destructively register/remove `cursor` (`--project`), `windsurf`, `claude-desktop`, `freehand` (`--project`), `mcp --config <path>`, or `git-hook` |
 
 ### MCP Tools & Resources
 | Name | Purpose |

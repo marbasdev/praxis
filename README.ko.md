@@ -58,7 +58,7 @@ _외부 DB나 Python · Node 런타임 없이 **단일 로컬 Go 실행 파일**
 - **범용 MCP 클라이언트 · Windows (Cursor · Windsurf · Claude Desktop — _공유 DB + 웹 콘솔 + MCP 도구_)**
   ```bash
   CGO_ENABLED=0 go build -trimpath -o bin/praxis ./cmd/praxis
-  ./bin/praxis install cursor          # cursor (--project 지원) | windsurf | claude-desktop | git-hook
+  ./bin/praxis install cursor          # cursor (--project 지원) | windsurf | claude-desktop | freehand | git-hook
   ./bin/praxis doctor                  # 설치·데몬·엔진 상태 점검
   ```
   기타 MCP 호스트는 `./bin/praxis install mcp --config /경로/mcp.json` 또는 `http://127.0.0.1:18095/mcp`로 연결할 수 있습니다.
@@ -162,13 +162,13 @@ _저장된 API 키와 `remotes.json` 토큰은 `~/.praxis/master.key`로 암호�
 # 1. 클라이언트 연동만 해제 (기억 데이터 보존)
 /plugin uninstall praxis                             # Claude Code
 agy plugin uninstall praxis                          # Antigravity
-~/.praxis/bin/praxis uninstall cursor                # cursor | windsurf | claude-desktop | git-hook
+~/.praxis/bin/praxis uninstall cursor                # cursor | windsurf | claude-desktop | freehand | git-hook
 
 # 2. 데몬 종료 및 로컬 데이터 완전 삭제
 ~/.praxis/bin/praxis daemon stop && rm -rf ~/.praxis
 ```
 
-> **참고**: 프로젝트 단위 자동 분리와 `pre-commit` 검사는 **Git 저장소(`.git`)** 기준이며, 훅이 없는 일반 MCP 클라이언트에서 대화가 요약되었다면 `query_project_memory(refresh=true)`를 1회 호출해 규칙을 복구하세요.
+> **참고**: 프로젝트 단위 자동 분리와 `pre-commit` 검사(저장소 진입 시 `core.hooksPath`·worktree 지원 자동 설치)는 **Git 저장소(`.git`)** 기준이며, 훅이 없는 일반 MCP 클라이언트에서 대화가 요약되었다면 `query_project_memory(refresh=true)`를 1회 호출해 규칙을 복구하세요.
 
 ---
 

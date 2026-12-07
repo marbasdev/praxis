@@ -34,7 +34,7 @@ Please set up and configure praxis for this project following guides/AI_SETUP.md
 - **Standalone Binary · Windows · Generic MCP Clients**
   ```bash
   CGO_ENABLED=0 go build -trimpath -o bin/praxis ./cmd/praxis
-  ./bin/praxis install cursor          # cursor (--project supported) | windsurf | claude-desktop | git-hook
+  ./bin/praxis install cursor          # cursor (--project supported) | windsurf | claude-desktop | freehand | git-hook
   ```
   For any other MCP host, run `./bin/praxis install mcp --config /path/to/mcp.json` or connect via `http://127.0.0.1:18095/mcp`.
 

@@ -1,6 +1,6 @@
 {
   "name": "praxis",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Stateful memory and execution harness backed by SQLite with lifecycle delta injection, Git rule sync, hybrid PreToolUse/Stop guardrails, and web console.",
   "author": {
     "name": "Praxis Contributors"

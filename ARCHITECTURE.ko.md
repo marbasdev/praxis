@@ -16,8 +16,8 @@ flowchart LR
 | 서브시스템 | 동작 원리 | 핵심 상태 · 엔드포인트 |
 | :--- | :--- | :--- |
 | **단일 데몬 · 팀 서버** | 첫 MCP/훅 호출 시 자동 기동하며, `praxis serve`는 SQLite `WAL` 동시 조회 풀과 SSE 실시간 푸시를 갖춘 멀티 유저 서버로 동작합니다. | `/mcp`, `/healthz`, `/api/daemon/{status,mcp,hook,export,import}`, `/api/events` |
-| **쓰기 게이트 · 번들** | 일회성 대화를 버리고 상충하는 옛 규칙은 `1:N` 원자적으로 덮어쓰며, 포터블 JSON 번들(`praxis.bundle.v1`) 이관·AI 병합을 지원합니다. | `memories` (`pinned`, 대체 계보 `superseded_by`) |
-| **세션 델타 · KV 캐시** | 이미 전달된 규칙은 건너뛰고(반복 턴 추론 `0`회), 미전달 규칙만 `TEAM > project:* > global > personal` 순으로 정렬 평가해 KV 캐시를 재사용합니다. | `session_sent`, `session_updates`, `session_compacts` (세션 캐시 상한 `256`개) |
+| **쓰기 게이트 · 번들** | 3D 구체성 루브릭으로 일회성 대화·추상적 일반론을 버리고 상충하는 옛 규칙은 `1:N` 원자적으로 덮어쓰며, 포터블 JSON 번들(`praxis.bundle.v1`) 이관·AI 병합을 지원합니다. | `memories` (`pinned`, `superseded_by`, `refine_cursor_log_id`) |
+| **세션 델타 · KV 캐시** | 이미 전달된 규칙은 건너뛰고(반복 턴 추론 `0`회), 미전달 규칙만 `TEAM > project:* > global > personal` 순으로 정렬 평가해 KV 캐시를 재사용하며 활성 컨텍스트 비대화 시 1회 `/compact` 안내를 전달합니다. | `session_sent`, `session_updates`, `session_compacts` (세션 캐시 상한 `256`개) |
 | **태스크별 모델 라우팅** | 판정 작업(`relevance`, `mutation`, `verify`, `calibrate`)은 출력 토큰 `0`개 경량 엔진으로, 텍스트 합성(`consolidate`, `progress`, `taxonomy`)은 생성 모델로 분리합니다. | 7개 `EvalTask` 라우트, `eval_telemetry` 지연 집계, `429`/`503` 폴백 |
 | **인증 · 4계층 격리** | SHA-256 토큰(`prx_*`)과 HMAC-SHA256 `HttpOnly` 세션·계정 스위처 쿠키로 인증하며, 팀/프로젝트 규칙은 공유하고 `global`·`personal`은 계정별로 격리합니다. | `users`, `internal_secrets`, `.praxis/TEAM_RULES.md` 인메모리 캐시 |
 
@@ -25,7 +25,7 @@ flowchart LR
 1. **조회 즉시 통과 · SSOT 리다이렉트 & 선반영 게이트 (`PreToolUse`)**: 읽기 전용 네이티브·MCP·그래프 CLI 도구(및 변동 없는 턴 내 `PreInvocation` 중간 스텝)는 추론 `0`회로 통과하며, 외부 MCP 영속 규칙 저장은 Praxis SSOT로 리다이렉트하고 미저장된 규칙 변경이 있으면 코드 수정 전에 먼저 규칙 저장을 요구합니다.
 2. **위험 쉘 · 배치 코드 사전 차단 & 승인 위임 (`PreToolUse`)**: 되돌리기 어려운 쉘 명령, 배치 코드(`REPL` · `run_workflow`), 계획 검사를 로컬·팀 규칙과 대조해 불변식 위반은 즉시 차단(`Deny`)하고, 사전 확인 조건부 규칙은 트랜스크립트 `(제안 ↔ 응답)` 쌍 확인 후 미승인 시 호스트 네이티브 승인 UI(`force_ask` · `ask`)로 위임합니다.
 3. **무지연 편집 · 리팩터링 스냅샷 (`PreToolUse`)**: 일반 파일 편집과 외부 코드 그래프·에디터 MCP 편집/리팩터링(`call_mcp_tool` · `mcp__*`)은 흐름을 멈추지 않고 수정 대상 및 리팩터링 직전 Git dirty 스냅샷(`turn_pending_edits`)만 기록합니다.
-4. **턴 종료 자체 교정 (`Stop`) · 커밋 방어 · 규칙 다듬기**: 턴 종료 시 누적 diff를 스코프당 1회 검증해 재수정을 유도하고(`git-precommit` 최종 확인), 웹 콘솔 요청 시 `guardrail_logs` 차단 이력으로 기존 규칙 문안을 보강합니다.
+4. **턴 종료 자체 교정 (`Stop`) · 커밋 방어 · 규칙 다듬기**: 턴 종료 시 누적 diff를 스코프당 1회 검증해 재수정을 유도하고(`core.hooksPath`·worktree 지원 `git-precommit` 자동 보장), 웹 콘솔 요청 시 커서 기반으로 `guardrail_logs` 차단 이력을 집계해 기존 규칙 문안을 보강합니다.
 
 ---
 
@@ -50,13 +50,13 @@ flowchart LR
 ### CLI 명령어
 | 명령 | 용도 |
 | :--- | :--- |
-| `praxis doctor [--json]` | 바이너리·데몬·SQLite `WAL`·Git 스코프·추론 엔진·원격 연결 일괄 자가 진단 |
+| `praxis doctor [--json]` | 바이너리·Antigravity/Claude Code 플러그인 캐시·데몬·SQLite `WAL`·Git 스코프·추론 엔진·원격 연결 일괄 자가 진단 |
 | `praxis daemon <subcmd>` | 로컬 데몬 제어: `status` · `start` · `stop` · `restart` · `logs` · `port [<daemon> <gguf> \| reset]` |
 | `praxis serve [--addr host:port]` | 인증된 멀티 유저 공유 팀 서버 실행 (최초 기동 시 초기 `admin` 토큰 출력) |
 | `praxis user <add\|list\|rotate\|disable>` | 팀 서버 계정 발급·목록·토큰 재발급·비활성화 (`--role admin\|member`) |
 | `praxis connect` / `disconnect` / `switch` | 원격 팀 서버 연결(`--global` 또는 `--repo .`), 해제, 다중 계정 프로필 즉시 전환 |
 | `praxis push` / `export` / `import` | 로컬→서버 이관 및 포터블 번들 입출력 (`--scope`, `--all`, `--mode exact\|merge`, `--dry-run`) |
-| `praxis install\|uninstall <target>` | `cursor`(`--project`), `windsurf`, `claude-desktop`, `mcp --config <path>`, `git-hook` 비파괴 등록·해제 |
+| `praxis install\|uninstall <target>` | `cursor`(`--project`), `windsurf`, `claude-desktop`, `freehand`(`--project`), `mcp --config <path>`, `git-hook` 비파괴 등록·해제 |
 
 ### MCP 도구 · 리소스
 | 이름 | 역할 |

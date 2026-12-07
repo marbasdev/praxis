@@ -34,7 +34,7 @@ guides/AI_SETUP.ko.md 가이드를 따라 이 프로젝트에 praxis를 설치 �
 - **단독 바이너리 · Windows · 범용 MCP 클라이언트**
   ```bash
   CGO_ENABLED=0 go build -trimpath -o bin/praxis ./cmd/praxis
-  ./bin/praxis install cursor          # cursor (--project 지원) | windsurf | claude-desktop | git-hook
+  ./bin/praxis install cursor          # cursor (--project 지원) | windsurf | claude-desktop | freehand | git-hook
   ```
   그 외 표준 MCP 클라이언트는 `./bin/praxis install mcp --config /경로/mcp.json` 또는 `http://127.0.0.1:18095/mcp`로 등록합니다.
 

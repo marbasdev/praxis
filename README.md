@@ -58,7 +58,7 @@ Generic memory MCPs only let an agent **recall** past notes when it remembers to
 - **Universal MCP Clients · Windows (Cursor · Windsurf · Claude Desktop — _shared DB + Web Console + MCP tools_)**
   ```bash
   CGO_ENABLED=0 go build -trimpath -o bin/praxis ./cmd/praxis
-  ./bin/praxis install cursor          # cursor (--project supported) | windsurf | claude-desktop | git-hook
+  ./bin/praxis install cursor          # cursor (--project supported) | windsurf | claude-desktop | freehand | git-hook
   ./bin/praxis doctor                  # Verify binary, daemon & engine health
   ```
   For any other MCP host, run `./bin/praxis install mcp --config /path/to/mcp.json` or connect via `http://127.0.0.1:18095/mcp`.
@@ -162,13 +162,13 @@ _Stored API keys and `remotes.json` tokens are sealed with `~/.praxis/master.key
 # 1. Detach client integration only (preserves stored rules)
 /plugin uninstall praxis                             # Claude Code
 agy plugin uninstall praxis                          # Antigravity
-~/.praxis/bin/praxis uninstall cursor                # cursor | windsurf | claude-desktop | git-hook
+~/.praxis/bin/praxis uninstall cursor                # cursor | windsurf | claude-desktop | freehand | git-hook
 
 # 2. Stop daemon and delete all local data
 ~/.praxis/bin/praxis daemon stop && rm -rf ~/.praxis
 ```
 
-> **Note**: Automatic project scoping and `pre-commit` enforcement rely on a **Git repository (`.git`)** root. In hookless MCP clients, call `query_project_memory(refresh=true)` once after chat compaction to restore active rules.
+> **Note**: Automatic project scoping and `pre-commit` enforcement (auto-installed on repo entry across `core.hooksPath` and worktrees) rely on a **Git repository (`.git`)** root. In hookless MCP clients, call `query_project_memory(refresh=true)` once after chat compaction to restore active rules.
 
 ---
 

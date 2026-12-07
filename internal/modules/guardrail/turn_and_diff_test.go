@@ -42,6 +42,23 @@ func TestDecodeHookEventAndCodecs(t *testing.T) {
 	if codeA != 0 || json.Unmarshal([]byte(outA), &payload) != nil || payload["decision"] != "deny" {
 		t.Fatalf("unexpected antigravity deny body (code=%d): %s", codeA, outA)
 	}
+
+	evFH := decodeHookEvent("freehand-pretool", []byte(`{"event":"pre_bash","session":"fh-99","cwd":"/tmp/ws1","command":"rm -rf build"}`))
+	if !evFH.Valid || evFH.Agent != "freehand" || evFH.SessionID != "fh-99" || evFH.ToolName != "bash" || evFH.ToolInput["command"] != "rm -rf build" {
+		t.Fatalf("unexpected freehand hook event: %+v", evFH)
+	}
+	if _, allowCode, _ := codecForAgent("freehand").FormatAllowPreTool(); allowCode != 0 {
+		t.Fatalf("expected freehand allow exit code 0, got %d", allowCode)
+	}
+	if askOut, askCode, _ := codecForAgent("freehand").FormatAskPreTool("confirm drop"); askCode != 1 || !strings.Contains(askOut, "CONFIRMATION REQUIRED") {
+		t.Fatalf("expected freehand ask exit code 1 with prompt hint, got %d: %s", askCode, askOut)
+	}
+	if !isReadOnlyShellCommand(`freehand mcp call praxis commit_memory '{"candidate_facts":["x"]}'`) || !isReadOnlyShellCommand("freehand mcp tools praxis") {
+		t.Fatalf("expected freehand mcp tools / praxis call to bypass pre_bash inference")
+	}
+	if isReadOnlyShellCommand(`freehand mcp call external_srv delete_all '{}'`) {
+		t.Fatalf("expected non-praxis freehand mcp call to remain guarded")
+	}
 }
 
 func newCompactSpyEval(lastTask *string, lastCount *int) *testkit.StubEval {

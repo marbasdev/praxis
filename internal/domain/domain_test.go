@@ -21,6 +21,12 @@ func TestAgentSpecsAndHookParsing(t *testing.T) {
 	if ag, ph, ok := ParseHookMode("git-precommit"); !ok || ag != "git" || ph != HookPhasePreCommit {
 		t.Fatalf("unexpected parse for git-precommit: %q %q %v", ag, ph, ok)
 	}
+	if ag, ph, ok := ParseHookMode("freehand-pretool"); !ok || ag != "freehand" || ph != HookPhasePreTool {
+		t.Fatalf("unexpected parse for freehand-pretool: %q %q %v", ag, ph, ok)
+	}
+	if _, _, ok := ParseHookMode("freehand-stop"); ok {
+		t.Fatalf("expected unsupported freehand-stop phase to fail parse")
+	}
 	if _, _, ok := ParseHookMode("antigravity-compact"); ok {
 		t.Fatalf("expected unsupported phase to fail parse")
 	}

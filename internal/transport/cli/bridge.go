@@ -62,14 +62,16 @@ func findHookTimeoutInJSON(rawJSON []byte, mode string) (time.Duration, bool) {
 		switch node := v.(type) {
 		case map[string]any:
 			if cmdStr, ok := node["command"].(string); ok && commandMatchesHookMode(cmdStr, mode) {
-				switch tv := node["timeout"].(type) {
-				case float64:
-					if tv > 0 {
-						return time.Duration(tv * float64(time.Second)), true
-					}
-				case string:
-					if d, ok := parseTimeoutSpec(tv); ok {
-						return d, true
+				for _, key := range []string{"timeout", "timeout_s"} {
+					switch tv := node[key].(type) {
+					case float64:
+						if tv > 0 {
+							return time.Duration(tv * float64(time.Second)), true
+						}
+					case string:
+						if d, ok := parseTimeoutSpec(tv); ok {
+							return d, true
+						}
 					}
 				}
 				return 0, false
@@ -108,6 +110,7 @@ func candidatePluginDirs() []string {
 		}
 	}
 	add(os.Getenv("PRAXIS_PLUGIN_DIR"))
+	add(os.Getenv("FREEHAND_HOME"))
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, spec := range domain.AllAgentSpecs() {
 			for _, rel := range spec.PluginDirRelPaths {
@@ -422,6 +425,7 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 	}
 	var p struct {
 		SessionID           string         `json:"session_id"`
+		Session             string         `json:"session"`
 		ConversationID      string         `json:"conversation_id"`
 		ConversationIDCamel string         `json:"conversationId"`
 		TranscriptPath      string         `json:"transcript_path"`
@@ -438,6 +442,7 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 		ContinuationActive  bool           `json:"continuationActive"`
 		ToolName            string         `json:"tool_name"`
 		Tool                string         `json:"tool"`
+		Command             string         `json:"command"`
 		ToolInput           map[string]any `json:"tool_input"`
 		Input               map[string]any `json:"input"`
 		ToolCall            *struct {
@@ -455,9 +460,15 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 	if len(toolIn) == 0 && p.ToolCall != nil {
 		toolIn = p.ToolCall.Args
 	}
+	if len(toolIn) == 0 && strings.TrimSpace(p.Command) != "" {
+		toolIn = map[string]any{"command": p.Command}
+	}
 	toolName := domain.FirstNonEmpty(p.ToolName, p.Tool)
 	if toolName == "" && p.ToolCall != nil {
 		toolName = strings.TrimSpace(p.ToolCall.Name)
+	}
+	if toolName == "" && strings.TrimSpace(p.Command) != "" {
+		toolName = "bash"
 	}
 	toolName, toolIn, _ = domain.UnwrapToolCall(toolName, toolIn)
 	targetPaths := domain.ExtractTargetFilePaths(toolIn)
@@ -469,7 +480,7 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 	paths = append(paths, p.WorkspacePaths...)
 	paths = append(paths, p.WorkspaceRoots...)
 	return hookInputPeek{
-		SessionID:          domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
+		SessionID:          domain.FirstNonEmpty(p.SessionID, p.Session, p.ConversationID, p.ConversationIDCamel),
 		Cwd:                domain.FirstNonEmpty(p.Cwd, p.Workspace),
 		WorkspacePaths:     paths,
 		Scope:              strings.TrimSpace(p.Scope),

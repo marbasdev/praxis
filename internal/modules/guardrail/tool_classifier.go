@@ -102,6 +102,19 @@ func isReadOnlyShellBin(bin string, fields []string) bool {
 	case "gortex", "gortex.exe":
 		ro, _, _ := domain.ClassifyExternalGraphCLI(bin, fields)
 		return ro
+	case "freehand", "freehand.exe":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "status", "skills", "--version", "-V", "-h", "--help":
+			return true
+		case "mcp":
+			if len(fields) == 2 || fields[2] == "tools" {
+				return true
+			}
+			return fields[2] == "call" && len(fields) >= 4 && fields[3] == "praxis"
+		}
 	}
 	return false
 }

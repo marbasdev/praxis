@@ -16,6 +16,7 @@ type hookToolCall struct {
 
 type hookPayload struct {
 	SessionID      string         `json:"session_id"`
+	Session        string         `json:"session"`
 	ConversationID string         `json:"conversation_id"`
 	Account        string         `json:"account"`
 	Cwd            string         `json:"cwd"`
@@ -30,6 +31,7 @@ type hookPayload struct {
 	Message        string         `json:"message"`
 	ToolName       string         `json:"tool_name"`
 	Tool           string         `json:"tool"`
+	Command        string         `json:"command"`
 	ProposedPlan   string         `json:"proposed_plan"`
 	ToolInput      map[string]any `json:"tool_input"`
 	Input          map[string]any `json:"input"`
@@ -90,10 +92,16 @@ func decodeHookEvent(mode string, rawStdin []byte) NormalizedHookEvent {
 	if len(toolIn) == 0 && p.ToolCall != nil {
 		toolIn = p.ToolCall.Args
 	}
+	if len(toolIn) == 0 && strings.TrimSpace(p.Command) != "" {
+		toolIn = map[string]any{"command": p.Command}
+	}
 
 	toolName := domain.FirstNonEmpty(p.ToolName, p.Tool)
 	if toolName == "" && p.ToolCall != nil {
 		toolName = strings.TrimSpace(p.ToolCall.Name)
+	}
+	if toolName == "" && strings.TrimSpace(p.Command) != "" {
+		toolName = "bash"
 	}
 	if toolName == "" && phase == domain.HookPhasePreCommit {
 		toolName = "git-commit"
@@ -112,7 +120,7 @@ func decodeHookEvent(mode string, rawStdin []byte) NormalizedHookEvent {
 		Phase:       phase,
 		Valid:       ok,
 		Raw:         p,
-		SessionID:   domain.FirstNonEmpty(p.SessionID, p.ConversationID, p.ConversationIDCamel),
+		SessionID:   domain.FirstNonEmpty(p.SessionID, p.Session, p.ConversationID, p.ConversationIDCamel),
 		Account:     strings.TrimSpace(p.Account),
 		Cwd:         domain.FirstNonEmpty(p.Cwd, p.Workspace),
 		Scope:       strings.TrimSpace(p.Scope),
@@ -167,6 +175,7 @@ func codecForAgent(agentID string) AgentCodec {
 func init() {
 	RegisterAgentCodec("claude", claudeAgentCodec{})
 	RegisterAgentCodec("antigravity", antigravityAgentCodec{})
+	RegisterAgentCodec("freehand", freehandAgentCodec{})
 	RegisterAgentCodec("git", gitAgentCodec{})
 }
 
@@ -231,6 +240,21 @@ func (gitAgentCodec) FormatAllowPreTool() (string, int, error)              { re
 func (gitAgentCodec) FormatAskPreTool(reason string) (string, int, error)   { return reason, 1, nil }
 func (gitAgentCodec) FormatDenyPreTool(reason string) (string, int, error)  { return reason, 1, nil }
 func (gitAgentCodec) FormatStopContinue(reason string) (string, int, error) { return reason, 1, nil }
+
+type freehandAgentCodec struct{}
+
+func (freehandAgentCodec) FormatEmpty() (string, int, error)              { return "", 0, nil }
+func (freehandAgentCodec) FormatContext(body string) (string, int, error) { return body, 0, nil }
+func (freehandAgentCodec) FormatAllowPreTool() (string, int, error)       { return "", 0, nil }
+func (freehandAgentCodec) FormatAskPreTool(reason string) (string, int, error) {
+	return "[CONFIRMATION REQUIRED] " + reason + "\nAsk the user for explicit approval in chat before running this command.", 1, nil
+}
+func (freehandAgentCodec) FormatDenyPreTool(reason string) (string, int, error) {
+	return reason, 1, nil
+}
+func (freehandAgentCodec) FormatStopContinue(reason string) (string, int, error) {
+	return reason, 1, nil
+}
 
 func formatContextBody(isStart, compacted bool, scopeNames, bodyParts []string) string {
 	scopeHeader := strings.Join(scopeNames, ", ")

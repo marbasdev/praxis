@@ -56,6 +56,13 @@ func TestHookTimeoutParsingAndBudgets(t *testing.T) {
 	if d, ok := resolveConfiguredHookTimeout("claude-pretool"); !ok || d != 8*time.Second {
 		t.Fatalf("resolveConfiguredHookTimeout = (%v, %v), want 8s", d, ok)
 	}
+	fhCfg := `{"hooks":{"pre_bash":[{"command":"'/usr/local/bin/praxis' -hook freehand-pretool","timeout_s":12}]}}`
+	if err := os.WriteFile(filepath.Join(pluginDir, "config.json"), []byte(fhCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := resolveConfiguredHookTimeout("freehand-pretool"); !ok || d != 12*time.Second {
+		t.Fatalf("resolveConfiguredHookTimeout(freehand-pretool) = (%v, %v), want 12s", d, ok)
+	}
 	if d, ok := resolveConfiguredHookTimeout("git-precommit"); ok || d != 0 {
 		t.Fatalf("expected no cap for git-precommit, got d=%v ok=%v", d, ok)
 	}
@@ -1080,6 +1087,66 @@ func TestInstallAndUninstallCLI(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("freehand-config-and-agents-preserve-siblings", func(t *testing.T) {
+			fhDir := filepath.Join(home, ".freehand")
+			if err := os.MkdirAll(fhDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fhCfg := filepath.Join(fhDir, "config.json")
+			fhAgents := filepath.Join(fhDir, "AGENTS.md")
+			seedFH := `{"model":"gpt-6-astra","mcp_servers":{"other":{"command":"echo"}},"hooks":{"pre_bash":["~/.freehand/check.sh"],"post_turn":["~/.freehand/notify.sh"]}}`
+			if err := os.WriteFile(fhCfg, []byte(seedFH), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(fhAgents, []byte("# Personal Notes\nKeep answers concise.\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code := executeArgs([]string{"install", "freehand", "--project"}, "1.4.2-test", RuntimeHooks{}); code == 0 {
+				t.Fatalf("expected --project on freehand target to fail")
+			}
+			if code := executeArgs([]string{"install", "freehand"}, "1.4.2-test", RuntimeHooks{}); code != 0 {
+				t.Fatalf("install freehand failed: %d", code)
+			}
+			if code := executeArgs([]string{"install", "freehand"}, "1.4.2-test", RuntimeHooks{}); code != 0 {
+				t.Fatalf("idempotent re-install freehand failed: %d", code)
+			}
+			rawCfg, _ := os.ReadFile(fhCfg)
+			var parsed map[string]any
+			if err := json.Unmarshal(rawCfg, &parsed); err != nil {
+				t.Fatalf("unmarshal freehand config: %v", err)
+			}
+			srvs, _ := parsed["mcp_servers"].(map[string]any)
+			if parsed["model"] != "gpt-6-astra" || srvs["other"] == nil || srvs["praxis"] == nil {
+				t.Fatalf("expected model, other server, and praxis preserved, got: %+v", parsed)
+			}
+			hooksObj, _ := parsed["hooks"].(map[string]any)
+			preList, _ := hooksObj["pre_bash"].([]any)
+			if len(preList) != 2 || hooksObj["post_turn"] == nil {
+				t.Fatalf("expected custom pre_bash + praxis pre_bash (no duplicates) + post_turn, got: %+v", hooksObj)
+			}
+			rawAgents, _ := os.ReadFile(fhAgents)
+			if !strings.Contains(string(rawAgents), "Keep answers concise.") || !strings.Contains(string(rawAgents), freehandAgentsStartMarker) {
+				t.Fatalf("expected AGENTS.md to preserve user notes and add praxis marker block, got:\n%s", string(rawAgents))
+			}
+
+			if code := executeArgs([]string{"uninstall", "freehand"}, "1.4.2-test", RuntimeHooks{}); code != 0 {
+				t.Fatalf("uninstall freehand failed: %d", code)
+			}
+			rawAfter, _ := os.ReadFile(fhCfg)
+			var after map[string]any
+			_ = json.Unmarshal(rawAfter, &after)
+			afterSrvs, _ := after["mcp_servers"].(map[string]any)
+			afterHooks, _ := after["hooks"].(map[string]any)
+			afterPre, _ := afterHooks["pre_bash"].([]any)
+			if afterSrvs["praxis"] != nil || afterSrvs["other"] == nil || len(afterPre) != 1 {
+				t.Fatalf("expected praxis removed and siblings preserved after uninstall, got: %+v", after)
+			}
+			rawAgentsAfter, _ := os.ReadFile(fhAgents)
+			if !strings.Contains(string(rawAgentsAfter), "Keep answers concise.") || strings.Contains(string(rawAgentsAfter), freehandAgentsStartMarker) {
+				t.Fatalf("expected AGENTS.md marker block removed and user notes preserved, got:\n%s", string(rawAgentsAfter))
+			}
+		})
 	})
 
 	t.Run("MalformedJSONNeverOverwritten", func(t *testing.T) {

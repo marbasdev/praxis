@@ -64,7 +64,7 @@ func runInstallCLI(args []string, uninstall bool) int {
 	}
 	pos := fs.Args()
 	if len(pos) != 1 {
-		fmt.Fprintf(os.Stderr, "usage: praxis %s <cursor|windsurf|claude-desktop|git-hook> [--project] [--config <path>]\n", verb)
+		fmt.Fprintf(os.Stderr, "usage: praxis %s <cursor|windsurf|claude-desktop|freehand|git-hook> [--project] [--config <path>]\n", verb)
 		return 2
 	}
 	err := applyInstallTarget(pos[0], installOptions{
@@ -104,6 +104,23 @@ func applyInstallTarget(rawTarget string, opts installOptions) error {
 		}
 		return installGitHook(exePath, home)
 
+	case "freehand":
+		if opts.project {
+			return fmt.Errorf("--project is not supported for target %q (FreeHand stores mcp_servers and hooks in user config.json)", rawTarget)
+		}
+		cfgPath, err := resolveFreehandConfigPath(home, opts.configPath)
+		if err != nil {
+			return err
+		}
+		if opts.uninstall {
+			return uninstallFreehand(cfgPath)
+		}
+		exePath, err := resolveSelfBinary()
+		if err != nil {
+			return fmt.Errorf("resolve executable path: %w", err)
+		}
+		return installFreehand(cfgPath, exePath)
+
 	case "cursor", "windsurf", "claude-desktop", "claude_desktop", "claudedesktop", "mcp":
 		wd, err := os.Getwd()
 		if err != nil {
@@ -123,7 +140,7 @@ func applyInstallTarget(rawTarget string, opts installOptions) error {
 		return installMCPServerEntry(cfgPath, exePath)
 
 	default:
-		return fmt.Errorf("unknown target %q (expected: cursor, windsurf, claude-desktop, git-hook; use native plugin install for Antigravity/Claude Code)", rawTarget)
+		return fmt.Errorf("unknown target %q (expected: cursor, windsurf, claude-desktop, freehand, git-hook; use native plugin install for Antigravity/Claude Code)", rawTarget)
 	}
 }
 
@@ -176,7 +193,7 @@ func resolveMCPConfigPath(target, home, cwd string, projectScope bool, explicitC
 		}
 		return claudeDesktopConfigPath(runtime.GOOS, home, os.Getenv), nil
 	case "mcp":
-		return "", fmt.Errorf("target \"mcp\" requires --config <path> (or specify cursor, windsurf, claude-desktop, git-hook)")
+		return "", fmt.Errorf("target \"mcp\" requires --config <path> (or specify cursor, windsurf, claude-desktop, freehand, git-hook)")
 	default:
 		return "", fmt.Errorf("unsupported MCP target %q", target)
 	}
@@ -331,6 +348,302 @@ func uninstallMCPServerEntry(cfgPath string) error {
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+const (
+	freehandAgentsStartMarker = "<!-- praxis:start -->"
+	freehandAgentsEndMarker   = "<!-- praxis:end -->"
+	freehandAgentsBlock       = freehandAgentsStartMarker + "\n" +
+		"- **Praxis SSOT (`freehand mcp call praxis ...`)**: Query active rules at task start (`query_project_memory '{}'`) and save approved rules/decisions atomically (`commit_memory` / `manage_memory` / `team_rules`) instead of static rule files.\n" +
+		"- **Gortex Code Graph**: When `gortex` is available in `PATH`, prefer `gortex call <tool> --index <git-root>` (`search`, `relations`, `analyze`, `explore`) over full-file reads.\n" +
+		freehandAgentsEndMarker
+)
+
+func resolveFreehandConfigPath(home, explicitConfig string) (string, error) {
+	if explicitConfig != "" {
+		if explicitConfig == "~" {
+			return home, nil
+		}
+		if strings.HasPrefix(explicitConfig, "~/") || strings.HasPrefix(explicitConfig, `~\`) {
+			explicitConfig = filepath.Join(home, explicitConfig[2:])
+		}
+		return filepath.Clean(explicitConfig), nil
+	}
+	if fhHome := strings.TrimSpace(os.Getenv("FREEHAND_HOME")); fhHome != "" {
+		return filepath.Join(filepath.Clean(fhHome), "config.json"), nil
+	}
+	return filepath.Join(home, ".freehand", "config.json"), nil
+}
+
+func formatFreehandHookCommand(exePath string) string {
+	if runtime.GOOS == "windows" {
+		return `"` + strings.ReplaceAll(exePath, `"`, `\"`) + `" -hook freehand-pretool`
+	}
+	return shellSingleQuote(exePath) + " -hook freehand-pretool"
+}
+
+func isFreehandPraxisHookEntry(item any) bool {
+	switch v := item.(type) {
+	case string:
+		return commandMatchesHookMode(v, "freehand-pretool")
+	case map[string]any:
+		cmd, _ := v["command"].(string)
+		return commandMatchesHookMode(cmd, "freehand-pretool")
+	}
+	return false
+}
+
+func writeTextAtomically(path string, content []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".praxis-txt-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, perm)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func upsertFreehandAgentsBlock(agentsPath string) error {
+	writePath := resolveWritableConfigPath(agentsPath)
+	perm := os.FileMode(0o600)
+	var existing string
+	if info, err := os.Stat(writePath); err == nil {
+		if p := info.Mode().Perm(); p != 0 {
+			perm = p
+		}
+		raw, rerr := os.ReadFile(writePath)
+		if rerr != nil {
+			return rerr
+		}
+		existing = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	var updated string
+	startIdx := strings.Index(existing, freehandAgentsStartMarker)
+	endIdx := strings.Index(existing, freehandAgentsEndMarker)
+	if startIdx >= 0 && endIdx > startIdx {
+		endIdx += len(freehandAgentsEndMarker)
+		updated = existing[:startIdx] + freehandAgentsBlock + existing[endIdx:]
+	} else if strings.TrimSpace(existing) == "" {
+		updated = freehandAgentsBlock + "\n"
+	} else {
+		updated = strings.TrimRight(existing, "\r\n") + "\n\n" + freehandAgentsBlock + "\n"
+	}
+	if !strings.HasSuffix(updated, "\n") {
+		updated += "\n"
+	}
+	return writeTextAtomically(writePath, []byte(updated), perm)
+}
+
+func removeFreehandAgentsBlock(agentsPath string) error {
+	writePath := resolveWritableConfigPath(agentsPath)
+	info, err := os.Stat(writePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o600
+	}
+	raw, err := os.ReadFile(writePath)
+	if err != nil {
+		return err
+	}
+	existing := string(raw)
+	startIdx := strings.Index(existing, freehandAgentsStartMarker)
+	endIdx := strings.Index(existing, freehandAgentsEndMarker)
+	if startIdx < 0 || endIdx <= startIdx {
+		return nil
+	}
+	endIdx += len(freehandAgentsEndMarker)
+	rest := strings.TrimSpace(existing[:startIdx] + existing[endIdx:])
+	if rest == "" {
+		return os.Remove(writePath)
+	}
+	return writeTextAtomically(writePath, []byte(rest+"\n"), perm)
+}
+
+func installFreehand(cfgPath, exePath string) error {
+	writePath := resolveWritableConfigPath(cfgPath)
+	root, perm, _, err := loadExistingJSONObject(writePath)
+	if err != nil {
+		return err
+	}
+
+	var servers map[string]any
+	if rawServers, exists := root["mcp_servers"]; exists && rawServers != nil {
+		var ok bool
+		servers, ok = rawServers.(map[string]any)
+		if !ok {
+			return fmt.Errorf("unexpected mcp_servers type in %s (expected JSON object)", cfgPath)
+		}
+	}
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	entry := map[string]any{}
+	if prev, ok := servers["praxis"].(map[string]any); ok {
+		for k, v := range prev {
+			entry[k] = v
+		}
+	}
+	entry["command"] = exePath
+	entry["args"] = []string{}
+	servers["praxis"] = entry
+	root["mcp_servers"] = servers
+
+	var hooksObj map[string]any
+	if rawHooks, exists := root["hooks"]; exists && rawHooks != nil {
+		var ok bool
+		hooksObj, ok = rawHooks.(map[string]any)
+		if !ok {
+			return fmt.Errorf("unexpected hooks type in %s (expected JSON object)", cfgPath)
+		}
+	}
+	if hooksObj == nil {
+		hooksObj = map[string]any{}
+	}
+
+	var preBash []any
+	if rawPre, exists := hooksObj["pre_bash"]; exists && rawPre != nil {
+		switch typed := rawPre.(type) {
+		case []any:
+			for _, item := range typed {
+				if !isFreehandPraxisHookEntry(item) {
+					preBash = append(preBash, item)
+				}
+			}
+		case string, map[string]any:
+			if !isFreehandPraxisHookEntry(typed) {
+				preBash = append(preBash, typed)
+			}
+		default:
+			return fmt.Errorf("unexpected hooks.pre_bash type in %s", cfgPath)
+		}
+	}
+	preBash = append(preBash, map[string]any{
+		"command":   formatFreehandHookCommand(exePath),
+		"timeout_s": 12,
+	})
+	hooksObj["pre_bash"] = preBash
+	root["hooks"] = hooksObj
+
+	if err := writeJSONObjectAtomically(writePath, root, perm); err != nil {
+		return err
+	}
+	agentsPath := filepath.Join(filepath.Dir(cfgPath), "AGENTS.md")
+	if err := upsertFreehandAgentsBlock(agentsPath); err != nil {
+		return err
+	}
+	fmt.Printf("[ok] Configured FreeHand praxis MCP + pre_bash hook in %s (and %s)\n", cfgPath, agentsPath)
+	return nil
+}
+
+func uninstallFreehand(cfgPath string) error {
+	writePath := resolveWritableConfigPath(cfgPath)
+	root, perm, exists, err := loadExistingJSONObject(writePath)
+	if err != nil {
+		return err
+	}
+	agentsPath := filepath.Join(filepath.Dir(cfgPath), "AGENTS.md")
+	if err := removeFreehandAgentsBlock(agentsPath); err != nil {
+		return err
+	}
+	if !exists {
+		fmt.Printf("[ok] FreeHand praxis integration already absent at %s\n", cfgPath)
+		return nil
+	}
+
+	changed := false
+	if rawServers, hasServers := root["mcp_servers"]; hasServers && rawServers != nil {
+		servers, ok := rawServers.(map[string]any)
+		if !ok {
+			return fmt.Errorf("unexpected mcp_servers type in %s (expected JSON object)", cfgPath)
+		}
+		if _, hasPraxis := servers["praxis"]; hasPraxis {
+			delete(servers, "praxis")
+			changed = true
+		}
+		if len(servers) == 0 {
+			delete(root, "mcp_servers")
+		} else {
+			root["mcp_servers"] = servers
+		}
+	}
+
+	if rawHooks, hasHooks := root["hooks"]; hasHooks && rawHooks != nil {
+		hooksObj, ok := rawHooks.(map[string]any)
+		if !ok {
+			return fmt.Errorf("unexpected hooks type in %s (expected JSON object)", cfgPath)
+		}
+		if rawPre, hasPre := hooksObj["pre_bash"]; hasPre && rawPre != nil {
+			var kept []any
+			switch typed := rawPre.(type) {
+			case []any:
+				for _, item := range typed {
+					if isFreehandPraxisHookEntry(item) {
+						changed = true
+					} else {
+						kept = append(kept, item)
+					}
+				}
+			case string, map[string]any:
+				if isFreehandPraxisHookEntry(typed) {
+					changed = true
+				} else {
+					kept = append(kept, typed)
+				}
+			default:
+				return fmt.Errorf("unexpected hooks.pre_bash type in %s", cfgPath)
+			}
+			if len(kept) == 0 {
+				delete(hooksObj, "pre_bash")
+			} else {
+				hooksObj["pre_bash"] = kept
+			}
+		}
+		if len(hooksObj) == 0 {
+			delete(root, "hooks")
+		} else {
+			root["hooks"] = hooksObj
+		}
+	}
+
+	if !changed {
+		fmt.Printf("[ok] FreeHand praxis integration already absent at %s\n", cfgPath)
+		return nil
+	}
+	if err := writeJSONObjectAtomically(writePath, root, perm); err != nil {
+		return err
+	}
+	fmt.Printf("[ok] Removed FreeHand praxis integration from %s\n", cfgPath)
+	return nil
 }
 
 func installGitHook(exePath, home string) error {

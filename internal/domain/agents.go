@@ -71,6 +71,19 @@ var agentCatalog = []AgentSpec{
 		},
 	},
 	{
+		ID:          "freehand",
+		DisplayName: "Freehand",
+		PluginDirRelPaths: []string{
+			".freehand",
+		},
+		ManifestRelPaths: []string{
+			"config.json",
+		},
+		Phases: []HookPhase{
+			HookPhasePreTool,
+		},
+	},
+	{
 		ID:          "git",
 		DisplayName: "Git",
 		Phases: []HookPhase{

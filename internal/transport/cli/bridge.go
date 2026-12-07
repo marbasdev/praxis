@@ -110,6 +110,7 @@ func candidatePluginDirs() []string {
 		}
 	}
 	add(os.Getenv("PRAXIS_PLUGIN_DIR"))
+	add(os.Getenv("CLAUDE_PLUGIN_ROOT"))
 	add(os.Getenv("FREEHAND_HOME"))
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, spec := range domain.AllAgentSpecs() {

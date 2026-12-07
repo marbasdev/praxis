@@ -605,6 +605,14 @@ func TestPluginManifestsAndAutoUpdateBootstrapper(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("invalid JSON in %s: %v", rel, err)
 		}
+		if rel == "plugins/praxis/.claude-plugin/plugin.json" {
+			if d, ok := findHookTimeoutInJSON(raw, "claude-pretool"); !ok || d != 12*time.Second {
+				t.Fatalf("expected claude-pretool timeout 12s in %s, got (%v, %v)", rel, d, ok)
+			}
+			if d, ok := findHookTimeoutInJSON(raw, "claude-stop"); !ok || d != 20*time.Second {
+				t.Fatalf("expected claude-stop timeout 20s in %s, got (%v, %v)", rel, d, ok)
+			}
+		}
 	}
 
 	if _, err := os.Stat(filepath.Join(repoRoot, "plugins/praxis/rules/AGENTS.md")); !os.IsNotExist(err) {
@@ -971,6 +979,30 @@ func TestDoctorCLIReportAndJSON(t *testing.T) {
 	syncCheck := checkDoctorBinary("1.3.0-test")
 	if syncCheck.Status != "ok" || !strings.Contains(syncCheck.Detail, "in-sync") {
 		t.Fatalf("expected ok once SKILL.md & MCP cache match, got: %+v", syncCheck)
+	}
+
+	claudeCacheDir := filepath.Join(tmp, ".claude", "plugins", "cache", "praxis-marketplace", "praxis", "1.3.0-test")
+	_ = os.MkdirAll(filepath.Join(claudeCacheDir, "skills", "memory-curator"), 0o755)
+	_ = os.MkdirAll(filepath.Join(claudeCacheDir, ".claude-plugin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, ".claude", "plugins"), 0o755)
+	regJSON := fmt.Sprintf(`{"version":2,"plugins":{"praxis@praxis-marketplace":[{"installPath":%q,"version":"1.2.9"}]}}`, claudeCacheDir)
+	_ = os.WriteFile(filepath.Join(tmp, ".claude", "plugins", "installed_plugins.json"), []byte(regJSON), 0o644)
+	_ = os.WriteFile(filepath.Join(claudeCacheDir, "skills", "memory-curator", "SKILL.md"), []byte("stale claude skill"), 0o644)
+	_ = os.WriteFile(filepath.Join(claudeCacheDir, ".claude-plugin", "plugin.json"), []byte(`{"hooks":{}}`), 0o644)
+
+	claudeDrift := checkDoctorBinary("1.3.0-test")
+	if claudeDrift.Status != "warn" || !strings.Contains(claudeDrift.Detail, "Claude plugin cache v1.2.9") || !strings.Contains(claudeDrift.Detail, "Claude cached SKILL.md out of date") || !strings.Contains(claudeDrift.Detail, "Claude cached plugin.json out of date") {
+		t.Fatalf("expected Claude cache drift warnings, got: %+v", claudeDrift)
+	}
+
+	regOK := fmt.Sprintf(`{"version":2,"plugins":{"praxis@praxis-marketplace":[{"installPath":%q,"version":"1.3.0-test"}]}}`, claudeCacheDir)
+	_ = os.WriteFile(filepath.Join(tmp, ".claude", "plugins", "installed_plugins.json"), []byte(regOK), 0o644)
+	_ = os.WriteFile(filepath.Join(claudeCacheDir, "skills", "memory-curator", "SKILL.md"), []byte(memory.PlaybookSkillMD), 0o644)
+	_ = os.WriteFile(filepath.Join(claudeCacheDir, ".claude-plugin", "plugin.json"), []byte(`{"hooks":{"PreToolUse":[{"hooks":[{"command":"praxis -hook claude-pretool","timeout":12}]}],"Stop":[{"hooks":[{"command":"praxis -hook claude-stop","timeout":20}]}]}}`), 0o644)
+
+	bothSync := checkDoctorBinary("1.3.0-test")
+	if bothSync.Status != "ok" || !strings.Contains(bothSync.Detail, "Claude Code") {
+		t.Fatalf("expected ok with Claude Code in-sync, got: %+v", bothSync)
 	}
 }
 

@@ -2,6 +2,9 @@
   "name": "praxis",
   "version": "1.4.2",
   "description": "Stateful memory and execution harness backed by SQLite with lifecycle delta injection, Git rule sync, hybrid PreToolUse/Stop guardrails, and web console.",
+  "author": {
+    "name": "Praxis Contributors"
+  },
   "license": "MIT",
   "repository": "https://github.com/marbasdev/praxis",
   "mcpServers": {
@@ -18,7 +21,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-start"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-start",
+            "timeout": 12
           }
         ]
       }
@@ -28,7 +32,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-turn"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-turn",
+            "timeout": 12
           }
         ]
       }
@@ -39,7 +44,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-pretool"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-pretool",
+            "timeout": 12
           }
         ]
       }
@@ -49,7 +55,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-stop"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-stop",
+            "timeout": 20
           }
         ]
       }
@@ -59,7 +66,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-end"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-end",
+            "timeout": 12
           }
         ]
       }
@@ -69,7 +77,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-compact"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-praxis.sh\" -hook claude-compact",
+            "timeout": 12
           }
         ]
       }

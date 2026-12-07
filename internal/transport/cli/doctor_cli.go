@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -113,15 +114,17 @@ func checkDoctorBinary(version string) DoctorCheck {
 	}
 
 	homeDir, _ := os.UserHomeDir()
+	cleanBinVer := strings.TrimPrefix(version, "v")
 	if homeDir != "" {
+		var warnings []string
+		var syncedHosts []string
 		pluginDir := filepath.Join(homeDir, ".gemini", "config", "plugins", "praxis")
 		pluginPath := filepath.Join(pluginDir, "plugin.json")
 		if data, err := os.ReadFile(pluginPath); err == nil {
-			var warnings []string
+			syncedHosts = append(syncedHosts, "Antigravity plugin & MCP")
 			var p struct {
 				Version string `json:"version"`
 			}
-			cleanBinVer := strings.TrimPrefix(version, "v")
 			if json.Unmarshal(data, &p) == nil && p.Version != "" {
 				cleanManifestVer := strings.TrimPrefix(p.Version, "v")
 				if cleanBinVer != "dev" && cleanManifestVer != cleanBinVer {
@@ -136,32 +139,26 @@ func checkDoctorBinary(version string) DoctorCheck {
 			if instData, ierr := os.ReadFile(mcpInstPath); ierr == nil && strings.TrimSpace(string(instData)) != strings.TrimSpace(tmcp.ServerInstructions) {
 				warnings = append(warnings, "host MCP cache out of date (reload IDE / MCP session)")
 			}
-			warnings = append(warnings, checkExternalGraphHookWarnings(homeDir)...)
-			if len(warnings) > 0 {
-				return DoctorCheck{
-					Category: "binary",
-					Status:   "warn",
-					Title:    title,
-					Detail:   fmt.Sprintf("v%s (%s) — %s", cleanBinVer, exe, strings.Join(warnings, "; ")),
-				}
-			}
-			return DoctorCheck{
-				Category: "binary",
-				Status:   "ok",
-				Title:    title,
-				Detail:   fmt.Sprintf("v%s (%s, in-sync with Antigravity plugin & MCP)", cleanBinVer, exe),
-			}
 		}
-	}
-
-	cleanVer := strings.TrimPrefix(version, "v")
-	if homeDir != "" {
-		if extWarns := checkExternalGraphHookWarnings(homeDir); len(extWarns) > 0 {
+		if claudeSynced, claudeWarns := checkClaudePluginWarnings(homeDir, cleanBinVer); claudeSynced {
+			syncedHosts = append(syncedHosts, "Claude Code")
+			warnings = append(warnings, claudeWarns...)
+		}
+		warnings = append(warnings, checkExternalGraphHookWarnings(homeDir)...)
+		if len(warnings) > 0 {
 			return DoctorCheck{
 				Category: "binary",
 				Status:   "warn",
 				Title:    title,
-				Detail:   fmt.Sprintf("v%s (%s) — %s", cleanVer, exe, strings.Join(extWarns, "; ")),
+				Detail:   fmt.Sprintf("v%s (%s) — %s", cleanBinVer, exe, strings.Join(warnings, "; ")),
+			}
+		}
+		if len(syncedHosts) > 0 {
+			return DoctorCheck{
+				Category: "binary",
+				Status:   "ok",
+				Title:    title,
+				Detail:   fmt.Sprintf("v%s (%s, in-sync with %s)", cleanBinVer, exe, strings.Join(syncedHosts, " & ")),
 			}
 		}
 	}
@@ -169,8 +166,83 @@ func checkDoctorBinary(version string) DoctorCheck {
 		Category: "binary",
 		Status:   "ok",
 		Title:    title,
-		Detail:   fmt.Sprintf("v%s (%s)", cleanVer, exe),
+		Detail:   fmt.Sprintf("v%s (%s)", cleanBinVer, exe),
 	}
+}
+
+func checkClaudePluginWarnings(homeDir, cleanBinVer string) (bool, []string) {
+	if homeDir == "" {
+		return false, nil
+	}
+	regPath := filepath.Join(homeDir, ".claude", "plugins", "installed_plugins.json")
+	raw, err := os.ReadFile(regPath)
+	if err != nil {
+		return false, nil
+	}
+	var reg struct {
+		Plugins map[string][]struct {
+			InstallPath string `json:"installPath"`
+			Version     string `json:"version"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(raw, &reg) != nil || len(reg.Plugins) == 0 {
+		return false, nil
+	}
+
+	disabled := make(map[string]bool)
+	if sRaw, serr := os.ReadFile(filepath.Join(homeDir, ".claude", "settings.json")); serr == nil {
+		var settings struct {
+			EnabledPlugins map[string]bool `json:"enabledPlugins"`
+		}
+		if json.Unmarshal(sRaw, &settings) == nil {
+			for k, enabled := range settings.EnabledPlugins {
+				if !enabled {
+					disabled[k] = true
+				}
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(reg.Plugins))
+	for k := range reg.Plugins {
+		if k == "praxis" || strings.HasPrefix(k, "praxis@") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+
+	var found bool
+	var warnings []string
+	for _, key := range keys {
+		if disabled[key] {
+			continue
+		}
+		for _, ent := range reg.Plugins[key] {
+			if strings.TrimSpace(ent.InstallPath) == "" {
+				continue
+			}
+			if info, serr := os.Stat(ent.InstallPath); serr != nil || !info.IsDir() {
+				continue
+			}
+			found = true
+			refreshCmd := fmt.Sprintf("claude plugin uninstall %s && claude plugin install %s", key, key)
+			if cleanVer := strings.TrimPrefix(strings.TrimSpace(ent.Version), "v"); cleanBinVer != "dev" && cleanVer != "" && cleanVer != cleanBinVer {
+				warnings = append(warnings, fmt.Sprintf("Claude plugin cache v%s (run '%s')", cleanVer, refreshCmd))
+			}
+			skillPath := filepath.Join(ent.InstallPath, "skills", "memory-curator", "SKILL.md")
+			if skillData, serr := os.ReadFile(skillPath); serr != nil || strings.TrimSpace(string(skillData)) != strings.TrimSpace(memory.PlaybookSkillMD) {
+				warnings = append(warnings, fmt.Sprintf("Claude cached SKILL.md out of date (run '%s')", refreshCmd))
+			}
+			manifestPath := filepath.Join(ent.InstallPath, ".claude-plugin", "plugin.json")
+			manifestData, merr := os.ReadFile(manifestPath)
+			_, hasPre := findHookTimeoutInJSON(manifestData, "claude-pretool")
+			_, hasStop := findHookTimeoutInJSON(manifestData, "claude-stop")
+			if merr != nil || !hasPre || !hasStop {
+				warnings = append(warnings, fmt.Sprintf("Claude cached plugin.json out of date (run '%s')", refreshCmd))
+			}
+		}
+	}
+	return found, warnings
 }
 
 func hasSoftGortexHookMode(s string) bool {

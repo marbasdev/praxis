@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -16,8 +17,8 @@ import (
 
 const (
 	maxCompactSummaryRunes   = 1500
-	maxTranscriptScanBytes   = 512 * 1024
-	TranscriptBloatWarnBytes = 600 * 1024
+	maxTranscriptScanBytes   = 16 * 1024 * 1024
+	maxCompactMarkerLineSize = 2 * 1024 * 1024
 )
 
 type transcriptCompactLine struct {
@@ -70,24 +71,99 @@ func extractCompactLineText(v any) string {
 	}
 }
 
-func scanTranscriptCompactionWindow(transcriptPath string, prevOffset int64) (alignedEnd int64, markerOffset int64, marker string, summary string, createdAt string, ok bool) {
+func containsFoldASCII(b []byte, lower string) bool {
+	n := len(lower)
+	if n == 0 || len(b) < n {
+		return false
+	}
+	first := lower[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(b) - n
+	for i := 0; i <= limit; i++ {
+		c := b[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			cb := b[i+j]
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if cb != lower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectCompactionLine(rawLine []byte, lineOffset int64, marker, summary, createdAt *string) {
+	trimmed := bytes.TrimSpace(rawLine)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return
+	}
+	if !containsFoldASCII(trimmed, "checkpoint") &&
+		!containsFoldASCII(trimmed, "iscompactsummary") &&
+		!containsFoldASCII(trimmed, "compact_boundary") {
+		return
+	}
+	var entry transcriptCompactLine
+	if json.Unmarshal(trimmed, &entry) != nil {
+		return
+	}
+	switch {
+	case strings.EqualFold(entry.Type, "CHECKPOINT"):
+		*marker = fmt.Sprintf("checkpoint:%d:%s", entry.StepIndex, strings.TrimSpace(entry.CreatedAt))
+		*createdAt = strings.TrimSpace(entry.CreatedAt)
+		if txt := cleanCompactionSummary(extractCompactLineText(entry.Content)); txt != "" {
+			*summary = txt
+		}
+	case entry.IsCompactSummary:
+		if *marker == "" {
+			*marker = fmt.Sprintf("claude-compact-summary:%s:%d", strings.TrimSpace(entry.CreatedAt), lineOffset)
+		}
+		if ts := strings.TrimSpace(entry.CreatedAt); ts != "" {
+			*createdAt = ts
+		}
+		txt := cleanCompactionSummary(extractCompactLineText(entry.Content))
+		if txt == "" {
+			txt = cleanCompactionSummary(extractCompactLineText(entry.Message.Content))
+		}
+		if txt != "" {
+			*summary = txt
+		}
+	case strings.EqualFold(entry.Type, "system") && strings.EqualFold(entry.Subtype, "compact_boundary"):
+		*marker = fmt.Sprintf("compact-boundary:%s:%d", strings.TrimSpace(entry.CreatedAt), lineOffset)
+		*createdAt = strings.TrimSpace(entry.CreatedAt)
+	}
+}
+
+func scanTranscriptCompactionWindow(transcriptPath string, prevOffset int64) (alignedEnd int64, marker string, summary string, createdAt string, ok bool) {
 	p := strings.TrimSpace(transcriptPath)
 	if p == "" {
-		return prevOffset, -1, "", "", "", false
+		return prevOffset, "", "", "", false
 	}
 	info, err := os.Stat(p)
 	if err != nil || info.IsDir() {
-		return prevOffset, -1, "", "", "", false
+		return prevOffset, "", "", "", false
 	}
 	fileSize := info.Size()
 	if fileSize == 0 {
-		return 0, -1, "", "", "", true
+		return 0, "", "", "", true
 	}
 	if prevOffset < 0 || fileSize < prevOffset {
 		prevOffset = 0
 	}
 	if fileSize == prevOffset {
-		return prevOffset, -1, "", "", "", true
+		return prevOffset, "", "", "", true
 	}
 
 	startOff := prevOffset
@@ -99,73 +175,80 @@ func scanTranscriptCompactionWindow(transcriptPath string, prevOffset int64) (al
 
 	f, err := os.Open(p)
 	if err != nil {
-		return prevOffset, -1, "", "", "", false
+		return prevOffset, "", "", "", false
 	}
 	defer f.Close()
 
 	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
-		return prevOffset, -1, "", "", "", false
-	}
-	chunk, err := io.ReadAll(io.LimitReader(f, maxTranscriptScanBytes+1024))
-	if err != nil {
-		return prevOffset, -1, "", "", "", false
-	}
-	lastNL := bytes.LastIndexByte(chunk, '\n')
-	if lastNL < 0 {
-		return prevOffset, -1, "", "", "", true
-	}
-	alignedEnd = startOff + int64(lastNL+1)
-	linesChunk := chunk[:lastNL]
-	offsetCursor := startOff
-	if snappedMidLine {
-		if firstNL := bytes.IndexByte(linesChunk, '\n'); firstNL >= 0 {
-			linesChunk = linesChunk[firstNL+1:]
-			offsetCursor += int64(firstNL + 1)
-		} else {
-			return alignedEnd, -1, "", "", "", true
-		}
+		return prevOffset, "", "", "", false
 	}
 
-	markerOffset = -1
-	for _, rawLine := range bytes.Split(linesChunk, []byte{'\n'}) {
-		lineLen := int64(len(rawLine)) + 1
-		trimmed := bytes.TrimSpace(rawLine)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			var entry transcriptCompactLine
-			if json.Unmarshal(trimmed, &entry) == nil {
-				switch {
-				case strings.EqualFold(entry.Type, "CHECKPOINT"):
-					marker = fmt.Sprintf("checkpoint:%d:%s", entry.StepIndex, strings.TrimSpace(entry.CreatedAt))
-					markerOffset = offsetCursor
-					createdAt = strings.TrimSpace(entry.CreatedAt)
-					if txt := cleanCompactionSummary(extractCompactLineText(entry.Content)); txt != "" {
-						summary = txt
-					}
-				case entry.IsCompactSummary:
-					if marker == "" {
-						marker = fmt.Sprintf("claude-compact-summary:%s:%d", strings.TrimSpace(entry.CreatedAt), offsetCursor)
-					}
-					markerOffset = offsetCursor
-					if ts := strings.TrimSpace(entry.CreatedAt); ts != "" {
-						createdAt = ts
-					}
-					txt := cleanCompactionSummary(extractCompactLineText(entry.Content))
-					if txt == "" {
-						txt = cleanCompactionSummary(extractCompactLineText(entry.Message.Content))
-					}
-					if txt != "" {
-						summary = txt
-					}
-				case strings.EqualFold(entry.Type, "system") && strings.EqualFold(entry.Subtype, "compact_boundary"):
-					marker = fmt.Sprintf("compact-boundary:%s:%d", strings.TrimSpace(entry.CreatedAt), offsetCursor)
-					markerOffset = offsetCursor
-					createdAt = strings.TrimSpace(entry.CreatedAt)
+	alignedEnd = prevOffset
+	offsetCursor := startOff
+	br := bufio.NewReaderSize(f, 64*1024)
+
+	for {
+		lineStart := offsetCursor
+		frag, rerr := br.ReadSlice('\n')
+		if rerr == nil {
+			offsetCursor += int64(len(frag))
+			alignedEnd = offsetCursor
+			if snappedMidLine {
+				snappedMidLine = false
+				continue
+			}
+			inspectCompactionLine(frag[:len(frag)-1], lineStart, &marker, &summary, &createdAt)
+			continue
+		}
+		if rerr != bufio.ErrBufferFull {
+			if rerr == io.EOF {
+				return alignedEnd, marker, summary, createdAt, true
+			}
+			return prevOffset, "", "", "", false
+		}
+
+		var longLine []byte
+		capped := snappedMidLine
+		if !capped {
+			longLine = append(longLine, frag...)
+		}
+		curLen := int64(len(frag))
+		complete := false
+		for {
+			part, perr := br.ReadSlice('\n')
+			curLen += int64(len(part))
+			if !capped {
+				if len(longLine)+len(part) <= maxCompactMarkerLineSize {
+					longLine = append(longLine, part...)
+				} else {
+					longLine = nil
+					capped = true
 				}
 			}
+			if perr == nil {
+				complete = true
+				break
+			}
+			if perr != bufio.ErrBufferFull {
+				if perr != io.EOF {
+					return prevOffset, "", "", "", false
+				}
+				break
+			}
 		}
-		offsetCursor += lineLen
+		if !complete {
+			return alignedEnd, marker, summary, createdAt, true
+		}
+		offsetCursor += curLen
+		alignedEnd = offsetCursor
+		if snappedMidLine {
+			snappedMidLine = false
+			continue
+		}
+		if !capped && len(longLine) > 0 {
+			inspectCompactionLine(longLine[:len(longLine)-1], lineStart, &marker, &summary, &createdAt)
+		}
 	}
-	return alignedEnd, markerOffset, marker, summary, createdAt, true
 }
 
 func (s *Service) clearSessionDelivered(ctx context.Context, sessionID string) {
@@ -183,7 +266,7 @@ func (s *Service) clearSessionDelivered(ctx context.Context, sessionID string) {
 	}
 }
 
-func (s *Service) upsertSessionCompactState(ctx context.Context, sessionID string, offset, baseOffset int64, resetBloatWarn bool, marker, pendingSummary string, pending bool) {
+func (s *Service) upsertSessionCompactState(ctx context.Context, sessionID string, offset int64, marker, pendingSummary string, pending bool) {
 	if s == nil || s.db == nil || sessionID == "" {
 		return
 	}
@@ -191,22 +274,16 @@ func (s *Service) upsertSessionCompactState(ctx context.Context, sessionID strin
 	if pending {
 		pendInt = 1
 	}
-	resetInt := 0
-	if resetBloatWarn {
-		resetInt = 1
-	}
 	_, _ = s.db.ExecContext(ctx, `
-		INSERT INTO session_compacts (session_id, last_offset, base_offset, bloat_warned, last_marker, pending_summary, pending, updated_at)
-		VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+		INSERT INTO session_compacts (session_id, last_offset, last_marker, pending_summary, pending, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			last_offset = excluded.last_offset,
-			base_offset = excluded.base_offset,
-			bloat_warned = CASE WHEN ? <> 0 THEN 0 ELSE session_compacts.bloat_warned END,
 			last_marker = CASE WHEN excluded.last_marker <> '' THEN excluded.last_marker ELSE session_compacts.last_marker END,
 			pending_summary = excluded.pending_summary,
 			pending = excluded.pending,
 			updated_at = excluded.updated_at`,
-		sessionID, offset, baseOffset, marker, pendingSummary, pendInt, time.Now().Unix(), resetInt)
+		sessionID, offset, marker, pendingSummary, pendInt, time.Now().Unix())
 }
 
 // RecordPostCompact records a compaction summary from an explicit compact hook (e.g. Claude Code PostCompact)
@@ -218,18 +295,14 @@ func (s *Service) RecordPostCompact(ctx context.Context, sessionID, rawSummary, 
 	}
 	s.clearSessionDelivered(ctx, sessionID)
 	summary := cleanCompactionSummary(rawSummary)
-	alignedEnd, markerOffset, marker, logSummary, _, ok := scanTranscriptCompactionWindow(transcriptPath, 0)
+	alignedEnd, marker, logSummary, _, ok := scanTranscriptCompactionWindow(transcriptPath, 0)
 	if summary == "" && logSummary != "" {
 		summary = logSummary
 	}
 	if !ok {
 		alignedEnd = 0
 	}
-	baseOffset := alignedEnd
-	if markerOffset >= 0 {
-		baseOffset = markerOffset
-	}
-	s.upsertSessionCompactState(ctx, sessionID, alignedEnd, baseOffset, true, marker, summary, true)
+	s.upsertSessionCompactState(ctx, sessionID, alignedEnd, marker, summary, true)
 }
 
 func (s *Service) shouldRefreshInitialCheckpoint(ctx context.Context, sessionID, createdAt string) bool {
@@ -262,13 +335,13 @@ func (s *Service) InspectCompactionForHook(ctx context.Context, sessionID, trans
 	}
 	srcCompact := strings.EqualFold(strings.TrimSpace(source), "compact")
 
-	var prevOffset, prevBase int64
+	var prevOffset int64
 	var prevMarker, pendingSummary string
 	var pendingFlag int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT last_offset, base_offset, last_marker, pending_summary, pending
+		SELECT last_offset, last_marker, pending_summary, pending
 		FROM session_compacts WHERE session_id = ?`, sessionID).
-		Scan(&prevOffset, &prevBase, &prevMarker, &pendingSummary, &pendingFlag)
+		Scan(&prevOffset, &prevMarker, &pendingSummary, &pendingFlag)
 	hasRow := err == nil
 
 	if pendingFlag != 0 {
@@ -279,40 +352,13 @@ func (s *Service) InspectCompactionForHook(ctx context.Context, sessionID, trans
 		compacted = true
 	}
 
-	alignedEnd, markerOffset, marker, logSummary, createdAt, ok := scanTranscriptCompactionWindow(transcriptPath, prevOffset)
+	alignedEnd, marker, logSummary, createdAt, ok := scanTranscriptCompactionWindow(transcriptPath, prevOffset)
 	if !ok {
 		alignedEnd = prevOffset
 	}
-	if alignedEnd < prevBase {
-		prevBase = 0
-	}
 
-	nextBase := prevBase
-	resetBloat := false
-	if markerOffset >= 0 {
-		nextBase = markerOffset
-		resetBloat = marker != prevMarker
-	} else if compacted {
-		nextBase = alignedEnd
-		resetBloat = true
-	}
-
-	if isStart {
-		if compacted && summary == "" && logSummary != "" {
-			summary = logSummary
-		}
-		nextMarker := prevMarker
-		if marker != "" {
-			nextMarker = marker
-		}
-		s.upsertSessionCompactState(ctx, sessionID, alignedEnd, nextBase, resetBloat || compacted, nextMarker, "", false)
-		return compacted, summary
-	}
-
-	newMarker := marker != "" && marker != prevMarker
-	if newMarker && (hasRow || s.shouldRefreshInitialCheckpoint(ctx, sessionID, createdAt)) {
+	if !isStart && marker != "" && marker != prevMarker && (hasRow || s.shouldRefreshInitialCheckpoint(ctx, sessionID, createdAt)) {
 		compacted = true
-		resetBloat = true
 	}
 	if compacted && summary == "" && logSummary != "" {
 		summary = logSummary
@@ -321,35 +367,6 @@ func (s *Service) InspectCompactionForHook(ctx context.Context, sessionID, trans
 	if marker != "" {
 		nextMarker = marker
 	}
-	s.upsertSessionCompactState(ctx, sessionID, alignedEnd, nextBase, resetBloat, nextMarker, "", false)
+	s.upsertSessionCompactState(ctx, sessionID, alignedEnd, nextMarker, "", false)
 	return compacted, summary
-}
-
-func (s *Service) ConsumeTranscriptBloatHint(ctx context.Context, sessionID string) int64 {
-	sessionID = domain.ScopedSessionID(ctx, sessionID)
-	if s == nil || s.db == nil || sessionID == "" {
-		return 0
-	}
-	var lastOff, baseOff int64
-	var warned int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT last_offset, base_offset, bloat_warned FROM session_compacts WHERE session_id = ?`,
-		sessionID).Scan(&lastOff, &baseOff, &warned)
-	if err != nil || warned != 0 {
-		return 0
-	}
-	activeBytes := lastOff - baseOff
-	if activeBytes < TranscriptBloatWarnBytes {
-		return 0
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE session_compacts SET bloat_warned = 1 WHERE session_id = ? AND bloat_warned = 0`,
-		sessionID)
-	if err != nil {
-		return 0
-	}
-	if n, rerr := res.RowsAffected(); rerr != nil || n == 0 {
-		return 0
-	}
-	return activeBytes
 }

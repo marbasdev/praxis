@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"praxis/internal/domain"
-	"praxis/internal/modules/memory"
 	"praxis/internal/testkit"
 )
 
@@ -204,46 +203,32 @@ func TestAntigravityTranscriptCheckpointTriggersAutoPostCompactRecovery(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	bloatChunk := `{"step_index":13,"source":"MODEL","type":"GENERIC","status":"DONE","content":"` + strings.Repeat("x", int(memory.TranscriptBloatWarnBytes)+4096) + `"}` + "\n"
-	_, _ = f3.WriteString(bloatChunk)
+	largeToolLine := `{"step_index":13,"source":"MODEL","type":"GENERIC","status":"DONE","content":"` + strings.Repeat("x", 700*1024) + `"}` + "\n"
+	_, _ = f3.WriteString(largeToolLine)
 	_ = f3.Close()
 
-	midTurn, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "Run checks", "invocationNum": 2})
-	if outMid, _, errMid := st.gr.ExecuteHook(ctx, "antigravity-turn", midTurn, repo); errMid != nil || outMid != "{}" {
-		t.Fatalf("expected mid-turn step (invocationNum>0) to skip bloat hint, got %q (err=%v)", outMid, errMid)
-	}
-
 	turn5, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "Next feature"})
-	out5, code5, err5 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn5, repo)
-	if err5 != nil || code5 != 0 || !strings.Contains(out5, "[SESSION CONTEXT LARGE") {
-		t.Fatalf("expected one-time session bloat hint on new turn, got code=%d err=%v out=%s", code5, err5, out5)
-	}
-
-	turn6, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "Keep going"})
-	if out6, _, err6 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn6, repo); err6 != nil || out6 != "{}" {
-		t.Fatalf("expected bloat hint not to repeat within same compaction epoch, got %q (err=%v)", out6, err6)
+	if out5, code5, err5 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn5, repo); err5 != nil || code5 != 0 || out5 != "{}" {
+		t.Fatalf("expected large transcript window not to emit artificial context bloat warning, got code=%d err=%v out=%s", code5, err5, out5)
 	}
 
 	ckptLine2, _ := json.Marshal(map[string]any{
 		"step_index": 25, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
 		"created_at": "2026-11-14T01:15:00Z",
-		"content":    "# Task Overview\nCompacted again.",
+		"content":    "# Task Overview\nCompacted again before large subagent tool output.",
 	})
 	f4, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = fmt.Fprintln(f4, string(ckptLine2))
+	_, _ = f4.WriteString(`{"step_index":26,"source":"MODEL","type":"GENERIC","status":"DONE","content":"` + strings.Repeat("y", 768*1024) + `"}` + "\n")
 	_ = f4.Close()
 
-	turn7, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "After second sqlite compact"})
-	out7, _, err7 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn7, repo)
-	if err7 != nil || !strings.Contains(out7, "Post-Compact Restored") || strings.Contains(out7, "[SESSION CONTEXT LARGE") {
-		t.Fatalf("expected second checkpoint to reset active window without false bloat hint, got err=%v out=%s", err7, out7)
-	}
-	turn8, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "Small turn after second compact"})
-	if out8, _, err8 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn8, repo); err8 != nil || out8 != "{}" {
-		t.Fatalf("expected post-checkpoint small active window not to trigger bloat hint, got %q (err=%v)", out8, err8)
+	turn6, _ := json.Marshal(map[string]any{"conversationId": sid, "workspacePaths": []string{repo}, "transcriptPath": transcriptPath, "lastUserInput": "After second sqlite compact"})
+	out6, _, err6 := st.gr.ExecuteHook(ctx, "antigravity-turn", turn6, repo)
+	if err6 != nil || !strings.Contains(out6, "Post-Compact Restored") || !strings.Contains(out6, "SQLite WAL mode") {
+		t.Fatalf("expected checkpoint followed by >512KB tool output in same turn to still trigger post-compact restoration, got err=%v out=%s", err6, out6)
 	}
 }
 

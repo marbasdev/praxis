@@ -16,8 +16,8 @@ flowchart LR
 | 서브시스템 | 동작 원리 | 핵심 상태 · 엔드포인트 |
 | :--- | :--- | :--- |
 | **단일 데몬 · 팀 서버** | 첫 MCP/훅 호출 시 자동 기동하며, `praxis serve`는 SQLite `WAL` 동시 조회 풀과 SSE 실시간 푸시를 갖춘 멀티 유저 서버로 동작합니다. | `/mcp`, `/healthz`, `/api/daemon/{status,mcp,hook,export,import}`, `/api/events` |
-| **쓰기 게이트 · 번들** | 3D 구체성 루브릭으로 일회성 대화·추상적 일반론을 버리고 상충하는 옛 규칙은 `1:N` 원자적으로 덮어쓰며, 포터블 JSON 번들(`praxis.bundle.v1`) 이관·AI 병합을 지원합니다. | `memories` (`pinned`, `superseded_by`, `refine_cursor_log_id`) |
-| **세션 델타 · KV 캐시** | 이미 전달된 규칙은 건너뛰고(반복 턴 추론 `0`회), 미전달 규칙만 `TEAM > project:* > global > personal` 순으로 정렬 평가해 KV 캐시를 재사용하며 트랜스크립트 컴팩션 마커를 스트리밍 감지해 `/compact` 후 규칙을 자동 복원합니다. | `session_sent`, `session_updates`, `session_compacts` (세션 캐시 상한 `256`개) |
+| **쓰기 게이트 · 번들** | 3D 구체성 루브릭으로 일회성 잡담을 걸러내고(`user_approved` 명시 승인 및 `paths` glob 필터 지원) 상충 규칙은 `1:N` 원자적으로 덮어쓰며, `praxis.bundle.v1` JSON 번들을 지원합니다. | `memories` (`pinned`, `paths`, `superseded_by`, `refine_cursor_log_id`), `scope_aliases` |
+| **세션 델타 · 스코프 사슬** | 중첩 `.git` 조상 사슬(`Outer → Inner` + 세션 `anchor`/`cwd`/`touched` 합집합 및 서브에이전트 `agent_id` 격리)을 해석해 미전달 규칙만 KV 캐시 순으로 평가하고 `/compact` 후 자동 복원합니다. | `session_sent`, `session_updates`, `session_compacts`, `session_workspaces` |
 | **태스크별 모델 라우팅** | 판정 작업(`relevance`, `mutation`, `verify`, `calibrate`)은 출력 토큰 `0`개 경량 엔진으로, 텍스트 합성(`consolidate`, `progress`, `taxonomy`)은 생성 모델로 분리합니다. | 7개 `EvalTask` 라우트, `eval_telemetry` 지연 집계, `429`/`503` 폴백 |
 | **인증 · 4계층 격리** | SHA-256 토큰(`prx_*`)과 HMAC-SHA256 `HttpOnly` 세션·계정 스위처 쿠키로 인증하며, 팀/프로젝트 규칙은 공유하고 `global`·`personal`은 계정별로 격리합니다. | `users`, `internal_secrets`, `.praxis/TEAM_RULES.md` 인메모리 캐시 |
 
@@ -61,10 +61,10 @@ flowchart LR
 ### MCP 도구 · 리소스
 | 이름 | 역할 |
 | :--- | :--- |
-| `query_project_memory` | 스코프 우선순위(`TEAM → project:<repo> → global → personal`) 기반 활성 규칙 조회 및 세션 델타 반환 |
-| `commit_memory` | 단건·배치 규칙 정제(`INSERT`, `1:N` 덮어쓰기, 노이즈 스킵) 및 선택적 `synced_commit` 기록 |
-| `verify_plan_against_memory` | 실행 전 작업·명령 계획의 로컬·팀 규칙 위반 여부 사전 검증 |
-| `manage_memory` | `update` · `forget` · `undo` · `consolidate`(≤180자) · `purge` · `skip_onboarding` · `reset_onboarding` |
+| `query_project_memory` | 중첩 Git 스코프 사슬(`TEAM → project:<상위..하위> → global → personal`) 기반 활성 규칙 조회 및 세션 델타 반환 |
+| `commit_memory` | 단건·배치 규칙 정제(`INSERT`, `1:N` 덮어쓰기, 노이즈 스킵 · `paths` glob, `user_approved`, `synced_commit` 지원) |
+| `verify_plan_against_memory` | 실행 전 작업·명령 계획의 스코프 사슬 로컬·팀 규칙 위반 여부 사전 검증 |
+| `manage_memory` | `list` · `update` · `move` · `copy` · `rename_scope` · `alias_scope` · `forget` · `undo` · `consolidate`(≤180자) · `purge` · `skip_onboarding` · `reset_onboarding` |
 | `project_progress` | 읽기 전용 프로젝트 활동 타임라인 관리 (`record` · `update` · `list` · `sync` · `delete`) |
 | `team_rules` | `.praxis/TEAM_RULES.md` 제어 (`list` · `sync` · `add` · `promote` · `update` · `remove` · `resolve_conflict` · `duplicates` · `clean_duplicates` · `set_config`) |
 | `praxis://playbook/memory-curator` | 내장 온보딩·기억 큐레이션 플레이북 리소스 및 동명 프롬프트(`memory-curator`) |

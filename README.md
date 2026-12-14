@@ -29,8 +29,8 @@ Generic memory MCPs only let an agent **recall** past notes when it remembers to
 | **Cross-Agent Continuity** | Rules fragment across tools (`CLAUDE.md`, `.cursorrules`, separate MCPs) | **Switch freely between Claude Code, Antigravity & Cursor** on one shared live DB |
 | **Install & Footprint** | Requires Python/Node runtimes or external vector/graph databases | **Single static binary (`0` external deps)** · auto-spawns background daemon & Web Console |
 
-### 4-Tier Automatic Scope Isolation
-`praxis` detects each `.git` root to isolate `project:<repo>` rules automatically so switching repositories never mixes context, evaluating scopes in deterministic priority order: **`Team Rules (.praxis/TEAM_RULES.md)` → `project:<repo>` → `global` → `personal (optional overlay)`**.
+### 4-Tier & Nested Git Scope Isolation
+`praxis` walks enclosing `.git` roots (`Outer → Inner`, pinned via `.praxis/config.json` or `scope_aliases`) to isolate and compose `project:<repo>` hierarchies without mixing sibling repos—supporting subagent `agent_id` isolation, optional `paths` globs (e.g. `client/**`), and deterministic priority order: **`Team Rules (.praxis/TEAM_RULES.md)` → `project:<outer → inner>` (inner overrides outer) → `global` → `personal (optional overlay)`**.
 
 ---
 

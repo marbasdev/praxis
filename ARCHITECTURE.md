@@ -16,8 +16,8 @@ flowchart LR
 | Subsystem | How It Works | Key State & Endpoints |
 | :--- | :--- | :--- |
 | **Unified Daemon & Team Server** | Auto-spawns on first MCP/hook call locally; `praxis serve` runs an authenticated multi-user server with concurrent SQLite `WAL` reads and SSE domain push. | `/mcp`, `/healthz`, `/api/daemon/{status,mcp,hook,export,import}`, `/api/events` |
-| **Write Gate & Bundles** | Drops transient chatter and generic platitudes via a 3D specificity rubric, atomically retires conflicting rules (`1:N`), and exports/imports portable JSON bundles (`praxis.bundle.v1`) with AI merge. | `memories` (`pinned`, `superseded_by`, `refine_cursor_log_id`) |
-| **Session Delta & KV Prefix** | Skips already-delivered rules (`0` eval on repeat turns), evaluates unsent rules in `TEAM > project:* > global > personal` order for KV cache hits, and streams transcript compaction markers to auto-restore rules after `/compact`. | `session_sent`, `session_updates`, `session_compacts` (bounded at `256` sessions) |
+| **Write Gate & Bundles** | Drops transient chatter via a 3D specificity rubric (with `user_approved` score override & `paths` globs), atomically retires conflicting rules (`1:N`), and exports/imports `praxis.bundle.v1` JSON bundles. | `memories` (`pinned`, `paths`, `superseded_by`, `refine_cursor_log_id`), `scope_aliases` |
+| **Session Delta & Scope Chain** | Walks enclosing `.git` chains (`Outer → Inner` + session `anchor`/`cwd`/`touched` union & subagent `agent_id` isolation), skips delivered rules (`0` repeat eval), and auto-restores after `/compact`. | `session_sent`, `session_updates`, `session_compacts`, `session_workspaces` |
 | **Per-Task Model Routing** | Routes fast judgment (`relevance`, `mutation`, `verify`, `calibrate`) to `0`-output-token engines and synthesis (`consolidate`, `progress`, `taxonomy`) to companion models. | 7 `EvalTask` routes, `eval_telemetry` metrics, `429`/`503` fallback |
 | **Auth & 4-Tier Isolation** | Authenticates via SHA-256 tokens (`prx_*`) and HMAC-SHA256 `HttpOnly` session/switcher cookies; shares team/project rules while isolating `global` & `personal` per account. | `users`, `internal_secrets`, in-memory `.praxis/TEAM_RULES.md` cache |
 
@@ -61,10 +61,10 @@ flowchart LR
 ### MCP Tools & Resources
 | Name | Purpose |
 | :--- | :--- |
-| `query_project_memory` | Evaluate active rules (`TEAM → project:<repo> → global → personal`) and return unsent session deltas |
-| `commit_memory` | Evaluate single/batch candidate rules (`INSERT`, `1:N` overwrite, or skip) and optionally advance `synced_commit` |
-| `verify_plan_against_memory` | Check a proposed command or implementation plan against active local and team rules before execution |
-| `manage_memory` | `update` · `forget` · `undo` · `consolidate` (`<= 180` chars) · `purge` · `skip_onboarding` · `reset_onboarding` |
+| `query_project_memory` | Evaluate active rules across enclosing Git scope chains (`TEAM → project:<outer..inner> → global → personal`) and return unsent deltas |
+| `commit_memory` | Evaluate single/batch candidate rules (`INSERT`, `1:N` overwrite, or skip; supports `paths` globs, `user_approved`, and `synced_commit`) |
+| `verify_plan_against_memory` | Check a proposed command or implementation plan against active local and team rules across the scope chain |
+| `manage_memory` | `list` · `update` · `move` · `copy` · `rename_scope` · `alias_scope` · `forget` · `undo` · `consolidate` (`<= 180` chars) · `purge` · `skip_onboarding` · `reset_onboarding` |
 | `project_progress` | Manage the chronological project activity feed (`record` · `update` · `list` · `sync` · `delete`) |
 | `team_rules` | Manage `.praxis/TEAM_RULES.md` (`list` · `sync` · `add` · `promote` · `update` · `remove` · `resolve_conflict` · `duplicates` · `clean_duplicates` · `set_config`) |
 | `praxis://playbook/memory-curator` | Built-in onboarding and curation playbook resource (paired with the `memory-curator` prompt) |

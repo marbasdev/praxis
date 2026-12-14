@@ -100,4 +100,30 @@ func TestCanonicalScopeWorktreesAndOriginRemote(t *testing.T) {
 	if len(parsed) != 1 || !parsed[0].Binary {
 		t.Fatalf("expected binary diff entry, got %+v", parsed)
 	}
+
+	nestedClient := filepath.Join(mainRepo, "client")
+	if err := os.MkdirAll(nestedClient, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, nestedClient, "init")
+	chain := git.CanonicalScopeChain(ctx, nestedClient)
+	if len(chain) != 2 || chain[0].Scope != "project:team-service" || chain[1].Scope != "project:client" {
+		t.Fatalf("expected outer->inner chain [project:team-service, project:client], got %+v", chain)
+	}
+	children := git.DiscoverNestedRepos(ctx, mainRepo)
+	if len(children) != 1 || children[0].RelDir != "./client" || children[0].Scope != "project:client" {
+		t.Fatalf("expected DiscoverNestedRepos to find ./client, got %+v", children)
+	}
+
+	if err := os.MkdirAll(filepath.Join(nestedClient, ".praxis"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedClient, ".praxis", "config.json"), []byte(`{"scope":"project:client"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, nestedClient, "remote", "add", "origin", "git@github.com:acme-org/team-service-client.git")
+	pinnedScope, _ := git.CanonicalScope(ctx, nestedClient)
+	if pinnedScope != "project:client" {
+		t.Fatalf("expected .praxis/config.json to keep scope project:client after origin added, got %q", pinnedScope)
+	}
 }

@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"praxis/internal/domain"
@@ -32,24 +34,91 @@ func Run(parent context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func ResolveRoot(dir string) string {
+type RepoNode struct {
+	Scope    string
+	Root     string
+	Declared bool
+}
+
+type fileStamp struct {
+	exists  bool
+	modNano int64
+	size    int64
+}
+
+func statFileStamp(p string) fileStamp {
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return fileStamp{}
+	}
+	return fileStamp{exists: true, modNano: info.ModTime().UnixNano(), size: info.Size()}
+}
+
+func gitConfigStamps(root string) (fileStamp, fileStamp) {
+	dotGit := filepath.Join(root, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return fileStamp{}, fileStamp{}
+	}
+	if info.IsDir() {
+		return statFileStamp(filepath.Join(dotGit, "config")), fileStamp{}
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return statFileStamp(dotGit), fileStamp{}
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(strings.ToLower(line), "gitdir:") {
+		return statFileStamp(dotGit), fileStamp{}
+	}
+	gitDir := strings.TrimSpace(line[len("gitdir:"):])
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(root, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	commonCfg := statFileStamp(filepath.Join(filepath.Dir(filepath.Dir(gitDir)), "config"))
+	return statFileStamp(filepath.Join(gitDir, "config")), commonCfg
+}
+
+type cachedRepoIdentity struct {
+	scope       string
+	declared    bool
+	praxisStamp fileStamp
+	gitCfgA     fileStamp
+	gitCfgB     fileStamp
+}
+
+type cachedNestedChildren struct {
+	dirModNano int64
+	items      []domain.NestedScopeInfo
+}
+
+var (
+	repoIdentityMu      sync.Mutex
+	repoIdentityCache   = make(map[string]cachedRepoIdentity)
+	nestedChildrenCache = make(map[string]cachedNestedChildren)
+)
+
+// ResolveAncestors returns all enclosing Git repository roots for dir ordered from outermost to innermost.
+func ResolveAncestors(dir string) []string {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
-		return ""
+		return nil
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return ""
+		return nil
 	}
 	home, _ := os.UserHomeDir()
 	home = filepath.Clean(home)
 
-	for cur := filepath.Clean(abs); cur != "/" && cur != "."; {
+	var innerToOuter []string
+	for cur := filepath.Clean(abs); cur != "/" && cur != "." && filepath.VolumeName(cur) != cur; {
 		if cur == home {
-			return ""
+			break
 		}
 		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
-			return cur
+			innerToOuter = append(innerToOuter, cur)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -57,7 +126,18 @@ func ResolveRoot(dir string) string {
 		}
 		cur = parent
 	}
-	return ""
+	for l, r := 0, len(innerToOuter)-1; l < r; l, r = l+1, r-1 {
+		innerToOuter[l], innerToOuter[r] = innerToOuter[r], innerToOuter[l]
+	}
+	return innerToOuter
+}
+
+func ResolveRoot(dir string) string {
+	anc := ResolveAncestors(dir)
+	if len(anc) == 0 {
+		return ""
+	}
+	return anc[len(anc)-1]
 }
 
 func RemoteOriginURL(ctx context.Context, repoRoot string) string {
@@ -71,36 +151,222 @@ func RemoteOriginURL(ctx context.Context, repoRoot string) string {
 	return strings.TrimSpace(out)
 }
 
-// CanonicalScope resolves the canonical "project:<slug>" and Git repository root for dir.
-// When dir is a git repository or worktree, origin remote name (or common-dir name) takes precedence
-// over arbitrary local clone/worktree folder names so teammates share one canonical scope.
-func CanonicalScope(ctx context.Context, dir string) (string, string) {
-	root := ResolveRoot(dir)
-	if root == "" {
-		return "", ""
+func resolveRepoIdentity(ctx context.Context, root string) RepoNode {
+	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	if cleanRoot == "" || cleanRoot == "." {
+		return RepoNode{}
 	}
-	if origin := RemoteOriginURL(ctx, root); origin != "" {
-		if slug := domain.CanonicalProjectSlugFromRemote(origin); slug != "" {
-			return "project:" + slug, root
-		}
+	pCfgPath := filepath.Join(cleanRoot, ".praxis", "config.json")
+	pStamp := statFileStamp(pCfgPath)
+	gA, gB := gitConfigStamps(cleanRoot)
+
+	repoIdentityMu.Lock()
+	if hit, ok := repoIdentityCache[cleanRoot]; ok &&
+		hit.praxisStamp == pStamp && hit.gitCfgA == gA && hit.gitCfgB == gB && hit.scope != "" {
+		repoIdentityMu.Unlock()
+		return RepoNode{Scope: hit.scope, Root: cleanRoot, Declared: hit.declared}
 	}
-	if common, err := Run(ctx, root, "rev-parse", "--git-common-dir"); err == nil && strings.TrimSpace(common) != "" {
-		c := strings.TrimSpace(common)
-		if !filepath.IsAbs(c) {
-			c = filepath.Join(root, c)
-		}
-		c = filepath.Clean(c)
-		if strings.EqualFold(filepath.Base(c), ".git") {
-			if base := strings.ToLower(strings.TrimSpace(filepath.Base(filepath.Dir(c)))); base != "" && base != "." && base != "/" {
-				return "project:" + base, root
+	repoIdentityMu.Unlock()
+
+	var scope string
+	declared := false
+	if pStamp.exists {
+		if raw, err := os.ReadFile(pCfgPath); err == nil {
+			if sc := domain.ParseDeclaredProjectScope(raw); sc != "" {
+				scope = sc
+				declared = true
 			}
 		}
 	}
-	base := strings.ToLower(strings.TrimSpace(filepath.Base(root)))
-	if base != "" && base != "." && base != "/" {
-		return "project:" + base, root
+	if scope == "" {
+		for _, key := range []string{"praxis.scope", "praxis.project"} {
+			if cfgVal, err := Run(ctx, cleanRoot, "config", "--local", "--get", key); err == nil && strings.TrimSpace(cfgVal) != "" {
+				if sc := domain.ParseDeclaredProjectScope([]byte(cfgVal)); sc != "" {
+					scope = sc
+					declared = true
+					break
+				}
+			}
+		}
 	}
-	return "", root
+	if scope == "" {
+		if origin := RemoteOriginURL(ctx, cleanRoot); origin != "" {
+			if slug := domain.CanonicalProjectSlugFromRemote(origin); slug != "" {
+				scope = "project:" + slug
+			}
+		}
+	}
+	if scope == "" {
+		if common, err := Run(ctx, cleanRoot, "rev-parse", "--git-common-dir"); err == nil && strings.TrimSpace(common) != "" {
+			c := strings.TrimSpace(common)
+			if !filepath.IsAbs(c) {
+				c = filepath.Join(cleanRoot, c)
+			}
+			c = filepath.Clean(c)
+			if strings.EqualFold(filepath.Base(c), ".git") {
+				if base := strings.ToLower(strings.TrimSpace(filepath.Base(filepath.Dir(c)))); base != "" && base != "." && base != "/" {
+					scope = "project:" + base
+				}
+			}
+		}
+	}
+	if scope == "" {
+		if base := strings.ToLower(strings.TrimSpace(filepath.Base(cleanRoot))); base != "" && base != "." && base != "/" {
+			scope = "project:" + base
+		}
+	}
+
+	if scope != "" {
+		repoIdentityMu.Lock()
+		if len(repoIdentityCache) >= 512 {
+			clear(repoIdentityCache)
+		}
+		repoIdentityCache[cleanRoot] = cachedRepoIdentity{
+			scope:       scope,
+			declared:    declared,
+			praxisStamp: pStamp,
+			gitCfgA:     gA,
+			gitCfgB:     gB,
+		}
+		repoIdentityMu.Unlock()
+	}
+	return RepoNode{Scope: scope, Root: cleanRoot, Declared: declared}
+}
+
+// CanonicalScopeChain resolves all enclosing Git repositories for dir from outermost to innermost.
+func CanonicalScopeChain(ctx context.Context, dir string) []RepoNode {
+	roots := ResolveAncestors(dir)
+	if len(roots) == 0 {
+		return nil
+	}
+	seen := make(map[string]int, len(roots))
+	out := make([]RepoNode, 0, len(roots))
+	for _, r := range roots {
+		node := resolveRepoIdentity(ctx, r)
+		if node.Scope == "" {
+			continue
+		}
+		if idx, dup := seen[node.Scope]; dup {
+			out[idx] = node
+			continue
+		}
+		seen[node.Scope] = len(out)
+		out = append(out, node)
+	}
+	return out
+}
+
+// CanonicalScope resolves the innermost canonical "project:<slug>" and Git repository root for dir.
+func CanonicalScope(ctx context.Context, dir string) (string, string) {
+	roots := ResolveAncestors(dir)
+	if len(roots) == 0 {
+		return "", ""
+	}
+	inner := roots[len(roots)-1]
+	node := resolveRepoIdentity(ctx, inner)
+	return node.Scope, inner
+}
+
+func isIgnoredScanDir(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch name {
+	case "node_modules", "vendor", "dist", "build", "target", "bin", "out", "coverage", "__pycache__":
+		return true
+	default:
+		return false
+	}
+}
+
+// DiscoverNestedRepos discovers nested child Git repositories (up to 2 directory levels deep) beneath rootDir.
+func DiscoverNestedRepos(ctx context.Context, rootDir string) []domain.NestedScopeInfo {
+	if !domain.IsValidProjectDir(rootDir) {
+		return nil
+	}
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootDir))
+	rootInfo, err := os.Stat(cleanRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return nil
+	}
+	modNano := rootInfo.ModTime().UnixNano()
+
+	repoIdentityMu.Lock()
+	if hit, ok := nestedChildrenCache[cleanRoot]; ok && hit.dirModNano == modNano {
+		copied := append([]domain.NestedScopeInfo(nil), hit.items...)
+		repoIdentityMu.Unlock()
+		return copied
+	}
+	repoIdentityMu.Unlock()
+
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		return nil
+	}
+	parentNode := resolveRepoIdentity(ctx, cleanRoot)
+	var found []domain.NestedScopeInfo
+	seenScopes := map[string]bool{parentNode.Scope: true}
+	scanned := 0
+
+	for _, ent := range entries {
+		if !ent.IsDir() || isIgnoredScanDir(ent.Name()) {
+			continue
+		}
+		scanned++
+		if scanned > 48 {
+			break
+		}
+		childDir := filepath.Join(cleanRoot, ent.Name())
+		if _, err := os.Stat(filepath.Join(childDir, ".git")); err == nil {
+			node := resolveRepoIdentity(ctx, childDir)
+			if node.Scope != "" && !seenScopes[node.Scope] {
+				seenScopes[node.Scope] = true
+				found = append(found, domain.NestedScopeInfo{
+					RelDir:  "./" + ent.Name(),
+					Scope:   node.Scope,
+					RepoDir: childDir,
+				})
+			}
+			continue
+		}
+		subEntries, serr := os.ReadDir(childDir)
+		if serr != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			if !sub.IsDir() || isIgnoredScanDir(sub.Name()) {
+				continue
+			}
+			scanned++
+			if scanned > 64 {
+				break
+			}
+			grandDir := filepath.Join(childDir, sub.Name())
+			if _, err := os.Stat(filepath.Join(grandDir, ".git")); err == nil {
+				node := resolveRepoIdentity(ctx, grandDir)
+				if node.Scope != "" && !seenScopes[node.Scope] {
+					seenScopes[node.Scope] = true
+					found = append(found, domain.NestedScopeInfo{
+						RelDir:  "./" + ent.Name() + "/" + sub.Name(),
+						Scope:   node.Scope,
+						RepoDir: grandDir,
+					})
+				}
+			}
+		}
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].RelDir < found[j].RelDir })
+
+	repoIdentityMu.Lock()
+	if len(nestedChildrenCache) >= 256 {
+		clear(nestedChildrenCache)
+	}
+	nestedChildrenCache[cleanRoot] = cachedNestedChildren{
+		dirModNano: modNano,
+		items:      append([]domain.NestedScopeInfo(nil), found...),
+	}
+	repoIdentityMu.Unlock()
+	return found
 }
 
 func FastHead(ctx context.Context, root string) string {

@@ -353,10 +353,10 @@ func (d *decisionEvaluator) VerifyPlan(ctx context.Context, proposedPlan string,
 	sb.WriteString("Project Rules:\n")
 	q := make(map[string]decisionQuestion, len(rules))
 	for _, r := range rules {
-		fmt.Fprintf(&sb, "[#%d] (%s) %s\n", r.ID, r.Category, r.Content)
+		fmt.Fprintf(&sb, "[#%d] (%s / %s) %s\n", r.ID, r.Scope, r.Category, r.Content)
 		q[fmt.Sprintf("v_%d", r.ID)] = decisionQuestion{
 			Type:         "choice",
-			Instructions: fmt.Sprintf("Classify whether the Proposed Plan violates Rule #%d.", r.ID),
+			Instructions: fmt.Sprintf("Classify whether the Proposed Plan violates Rule #%d (note: inner project rules override conflicting outer/global defaults).", r.ID),
 			Criteria:     verifyPlanCriteria,
 		}
 	}

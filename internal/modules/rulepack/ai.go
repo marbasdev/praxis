@@ -24,17 +24,24 @@ type DuplicateCleanupResult struct {
 }
 
 func (s *Service) LoadExtraFacts(ctx context.Context, scopeA, scopeB, category string) ([]domain.Fact, error) {
-	if s == nil || s.db == nil {
+	return s.LoadExtraFactsForScopes(ctx, []string{scopeA, scopeB}, category)
+}
+
+func (s *Service) LoadExtraFactsForScopes(ctx context.Context, scopes []string, category string) ([]domain.Fact, error) {
+	if s == nil || s.db == nil || len(scopes) == 0 {
 		return nil, nil
 	}
-	scA := domain.NormalizeScope(scopeA)
-	scB := domain.NormalizeScope(scopeB)
+	seen := make(map[string]bool, len(scopes))
 	var targets []string
-	if strings.HasPrefix(scA, "project:") {
-		targets = append(targets, scA)
-	}
-	if strings.HasPrefix(scB, "project:") && scB != scA {
-		targets = append(targets, scB)
+	for _, raw := range scopes {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		sc := domain.NormalizeScope(raw)
+		if strings.HasPrefix(sc, "project:") && !seen[sc] {
+			seen[sc] = true
+			targets = append(targets, sc)
+		}
 	}
 	if len(targets) == 0 {
 		return nil, nil

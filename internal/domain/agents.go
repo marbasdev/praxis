@@ -11,23 +11,27 @@ import (
 type HookPhase string
 
 const (
-	HookPhaseSessionStart HookPhase = "start"
-	HookPhaseTurn         HookPhase = "turn"
-	HookPhasePreTool      HookPhase = "pretool"
-	HookPhaseStop         HookPhase = "stop"
-	HookPhasePreCommit    HookPhase = "precommit"
-	HookPhaseSessionEnd   HookPhase = "end"
-	HookPhaseCompact      HookPhase = "compact"
+	HookPhaseSessionStart  HookPhase = "start"
+	HookPhaseTurn          HookPhase = "turn"
+	HookPhasePreTool       HookPhase = "pretool"
+	HookPhaseStop          HookPhase = "stop"
+	HookPhasePreCommit     HookPhase = "precommit"
+	HookPhaseSessionEnd    HookPhase = "end"
+	HookPhaseCompact       HookPhase = "compact"
+	HookPhaseSubagentStart HookPhase = "subagent-start"
+	HookPhaseSubagentStop  HookPhase = "subagent-stop"
 )
 
 var validHookPhases = map[HookPhase]bool{
-	HookPhaseSessionStart: true,
-	HookPhaseTurn:         true,
-	HookPhasePreTool:      true,
-	HookPhaseStop:         true,
-	HookPhasePreCommit:    true,
-	HookPhaseSessionEnd:   true,
-	HookPhaseCompact:      true,
+	HookPhaseSessionStart:  true,
+	HookPhaseTurn:          true,
+	HookPhasePreTool:       true,
+	HookPhaseStop:          true,
+	HookPhasePreCommit:     true,
+	HookPhaseSessionEnd:    true,
+	HookPhaseCompact:       true,
+	HookPhaseSubagentStart: true,
+	HookPhaseSubagentStop:  true,
 }
 
 type AgentSpec struct {
@@ -52,6 +56,8 @@ var agentCatalog = []AgentSpec{
 			HookPhaseStop,
 			HookPhaseSessionEnd,
 			HookPhaseCompact,
+			HookPhaseSubagentStart,
+			HookPhaseSubagentStop,
 		},
 	},
 	{
@@ -165,6 +171,10 @@ func FormatHookSourceLabel(source string) string {
 		return "SessionStart (" + spec.DisplayName + ")"
 	case HookPhaseTurn:
 		return "PreInvocation (" + spec.DisplayName + ")"
+	case HookPhaseSubagentStart:
+		return "SubagentStart (" + spec.DisplayName + ")"
+	case HookPhaseSubagentStop:
+		return "SubagentStop (" + spec.DisplayName + ")"
 	default:
 		return source
 	}

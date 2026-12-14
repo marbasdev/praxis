@@ -72,6 +72,7 @@ func (s *Service) ExportBundle(ctx context.Context, q domain.RecordQuery, ids []
 			Category:    r.Category,
 			SubCategory: r.SubCategory,
 			Tags:        append([]string(nil), r.Tags...),
+			Paths:       append([]string(nil), r.Paths...),
 			Content:     r.Content,
 			Confidence:  r.Confidence,
 			Pinned:      r.Pinned,
@@ -86,6 +87,7 @@ type preparedBundleItem struct {
 	category    string
 	subCategory string
 	tags        []string
+	paths       []string
 	content     string
 	confidence  float64
 	pinned      bool
@@ -164,6 +166,7 @@ func (s *Service) ImportBundle(ctx context.Context, bundle domain.MemoryBundle, 
 			category:    cat,
 			subCategory: sub,
 			tags:        domain.NormalizeTags(sc, raw.Tags),
+			paths:       domain.NormalizePathGlobs(raw.Paths),
 			content:     content,
 			confidence:  conf,
 			pinned:      raw.Pinned,
@@ -244,8 +247,8 @@ func (s *Service) applyBundleExact(ctx context.Context, scopeOrder []string, pen
 					pin = 1
 				}
 				r, err := tx.ExecContext(ctx,
-					`INSERT INTO memories (scope, account, category, sub_category, tags, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-					it.scope, acc, it.category, it.subCategory, strings.Join(it.tags, " "), it.content, it.confidence, pin)
+					`INSERT INTO memories (scope, account, category, sub_category, tags, paths, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+					it.scope, acc, it.category, it.subCategory, strings.Join(it.tags, " "), domain.EncodePathGlobs(it.paths), it.content, it.confidence, pin)
 				if err != nil {
 					return err
 				}
@@ -382,8 +385,8 @@ func (s *Service) applyBundleMerge(ctx context.Context, scopeOrder []string, pen
 				var newID int64
 				if err := s.withTx(ctx, func(tx *sql.Tx) error {
 					r, err := tx.ExecContext(ctx,
-						`INSERT INTO memories (scope, account, category, sub_category, tags, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-						it.scope, acc, it.category, it.subCategory, strings.Join(it.tags, " "), it.content, it.confidence, pinInt)
+						`INSERT INTO memories (scope, account, category, sub_category, tags, paths, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+						it.scope, acc, it.category, it.subCategory, strings.Join(it.tags, " "), domain.EncodePathGlobs(it.paths), it.content, it.confidence, pinInt)
 					if err != nil {
 						return err
 					}
@@ -430,6 +433,7 @@ func (s *Service) applyBundleMerge(ctx context.Context, scopeOrder []string, pen
 					Category:    it.category,
 					SubCategory: it.subCategory,
 					Tags:        it.tags,
+					Paths:       it.paths,
 					Content:     it.content,
 					Pinned:      pinned,
 				}

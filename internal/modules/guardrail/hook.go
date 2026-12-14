@@ -5,38 +5,166 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"praxis/internal/domain"
 	"praxis/internal/infra/git"
+	"praxis/internal/modules/memory"
 )
 
 type hookWorkspaceTarget struct {
-	Scope   string
-	RepoDir string
-	RootDir string
+	Scope          string
+	RepoDir        string
+	RootDir        string
+	Layers         []domain.ScopeLayer
+	ActiveRelPaths map[string][]string
+	NestedChildren []domain.NestedScopeInfo
 }
 
-func scopeAndRepoFromPath(rawPath string) (string, string) {
+func chainLayersFromPath(ctx context.Context, rawPath, leafRole string) ([]domain.ScopeLayer, string, string) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
-		return "", ""
+		return nil, "", ""
 	}
 	dir := p
 	if info, err := os.Stat(p); err == nil && !info.IsDir() {
 		dir = filepath.Dir(p)
 	}
-	if sc, repoDir := git.CanonicalScope(context.Background(), dir); sc != "" {
-		return sc, repoDir
+	nodes := git.CanonicalScopeChain(ctx, dir)
+	if len(nodes) > 0 {
+		layers := make([]domain.ScopeLayer, 0, len(nodes))
+		for i, n := range nodes {
+			rl := "ancestor"
+			if i == 0 && len(nodes) > 1 {
+				rl = "root"
+			}
+			if i == len(nodes)-1 {
+				rl = leafRole
+			}
+			layers = append(layers, domain.ScopeLayer{Scope: n.Scope, Role: rl, RepoDir: n.Root})
+		}
+		leaf := nodes[len(nodes)-1]
+		return layers, leaf.Scope, leaf.Root
 	}
 	if domain.IsValidProjectDir(dir) {
 		base := strings.ToLower(domain.CanonicalPathBase(dir))
 		if base != "" {
-			return "project:" + base, ""
+			sc := "project:" + base
+			clean := filepath.Clean(dir)
+			return []domain.ScopeLayer{{Scope: sc, Role: leafRole, RepoDir: ""}}, sc, clean
 		}
 	}
-	return "", ""
+	return nil, "", ""
+}
+
+func scopeAndRepoFromPath(rawPath string) (string, string) {
+	_, sc, repo := chainLayersFromPath(context.Background(), rawPath, "cwd")
+	if sc != "" && git.ResolveRoot(repo) == "" {
+		return sc, ""
+	}
+	return sc, repo
+}
+
+func computeActiveRelPaths(layers []domain.ScopeLayer, cwd string, targetPaths []string, fallbackBase string) map[string][]string {
+	out := make(map[string][]string)
+	addRel := func(sc, rootDir, cand string) {
+		if rootDir == "" || strings.TrimSpace(cand) == "" {
+			return
+		}
+		abs := cand
+		if !filepath.IsAbs(abs) {
+			base := domain.FirstNonEmpty(cwd, fallbackBase, rootDir)
+			if base != "" {
+				abs = filepath.Join(base, abs)
+			}
+		}
+		rel := domain.RelPathWithinRoot(rootDir, abs)
+		if rel == "" {
+			return
+		}
+		for _, existing := range out[sc] {
+			if existing == rel {
+				return
+			}
+		}
+		out[sc] = append(out[sc], rel)
+	}
+
+	for _, l := range layers {
+		if l.RepoDir == "" {
+			continue
+		}
+		sc := domain.NormalizeScope(l.Scope)
+		addRel(sc, l.RepoDir, cwd)
+		for _, tp := range targetPaths {
+			addRel(sc, l.RepoDir, tp)
+		}
+		for _, other := range layers {
+			if other.RepoDir != "" && other.RepoDir != l.RepoDir {
+				addRel(sc, l.RepoDir, other.RepoDir)
+			}
+		}
+	}
+	return out
+}
+
+func mergeSessionAndCurrentLayers(stored, current []domain.ScopeLayer) []domain.ScopeLayer {
+	if len(stored) == 0 {
+		return current
+	}
+	if len(current) == 0 {
+		return stored
+	}
+	curByScope := make(map[string]domain.ScopeLayer, len(current))
+	for _, c := range current {
+		curByScope[domain.NormalizeScope(c.Scope)] = c
+	}
+
+	seen := make(map[string]bool, len(stored)+len(current))
+	var anchors, mid, tail []domain.ScopeLayer
+
+	for _, st := range stored {
+		sc := domain.NormalizeScope(st.Scope)
+		if cur, inCur := curByScope[sc]; inCur {
+			seen[sc] = true
+			rl := cur.Role
+			if st.Role == "anchor" && len(current) > 1 && sc == domain.NormalizeScope(current[0].Scope) {
+				rl = "root"
+			}
+			anchors = append(anchors, domain.ScopeLayer{
+				Scope:   sc,
+				Role:    rl,
+				RepoDir: domain.FirstNonEmpty(cur.RepoDir, st.RepoDir),
+			})
+			continue
+		}
+		if st.Role == "anchor" {
+			seen[sc] = true
+			anchors = append(anchors, domain.ScopeLayer{Scope: sc, Role: "root", RepoDir: st.RepoDir})
+		} else {
+			tail = append(tail, domain.ScopeLayer{Scope: sc, Role: "touched", RepoDir: st.RepoDir})
+		}
+	}
+	for _, cur := range current {
+		sc := domain.NormalizeScope(cur.Scope)
+		if !seen[sc] {
+			seen[sc] = true
+			mid = append(mid, cur)
+		}
+	}
+	out := make([]domain.ScopeLayer, 0, len(anchors)+len(mid)+len(tail))
+	out = append(out, anchors...)
+	out = append(out, mid...)
+	for _, tl := range tail {
+		sc := domain.NormalizeScope(tl.Scope)
+		if !seen[sc] {
+			seen[sc] = true
+			out = append(out, tl)
+		}
+	}
+	return out
 }
 
 func resolveHookSessionID(ctx context.Context, ev NormalizedHookEvent, primaryScope string) string {
@@ -47,29 +175,82 @@ func resolveHookSessionID(ctx context.Context, ev NormalizedHookEvent, primarySc
 	return domain.ScopedSessionID(ctx, raw)
 }
 
-func resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEvent, fallbackCwd string) ([]hookWorkspaceTarget, string) {
-	if ev.ClientCtx != nil && len(ev.ClientCtx.CanonicalScopes) > 0 {
-		seen := make(map[string]bool)
+func (s *Service) resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEvent, fallbackCwd string) ([]hookWorkspaceTarget, string) {
+	cwd := domain.FirstNonEmpty(ev.Cwd, fallbackCwd)
+	if cwd == "" && !domain.IsServerMode(ctx) {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = wd
+		}
+	}
+
+	if ev.ClientCtx != nil && (len(ev.ClientCtx.ScopeLayers) > 0 || len(ev.ClientCtx.CanonicalScopes) > 0) {
 		var targets []hookWorkspaceTarget
-		for _, raw := range ev.ClientCtx.CanonicalScopes {
-			sc := domain.NormalizeScope(raw)
-			if sc != "" && !seen[sc] {
+		if len(ev.ClientCtx.ScopeLayers) > 0 {
+			var curChain []domain.ScopeLayer
+			seen := make(map[string]bool)
+			for _, l := range ev.ClientCtx.ScopeLayers {
+				sc := domain.NormalizeScope(l.Scope)
+				if sc == "" || seen[sc] {
+					continue
+				}
 				seen[sc] = true
-				targets = append(targets, hookWorkspaceTarget{Scope: sc})
+				curChain = append(curChain, domain.ScopeLayer{Scope: sc, Role: l.Role, RepoDir: l.RepoDir})
+				if l.Role == "cwd" || l.Role == "workspace" || l.Role == "target" {
+					targets = append(targets, hookWorkspaceTarget{
+						Scope:          sc,
+						Layers:         curChain,
+						ActiveRelPaths: ev.ClientCtx.ActiveRelPaths,
+						NestedChildren: ev.ClientCtx.NestedSubScopes,
+					})
+					curChain = nil
+				}
+			}
+			if len(curChain) > 0 {
+				leaf := curChain[len(curChain)-1]
+				targets = append(targets, hookWorkspaceTarget{
+					Scope:          leaf.Scope,
+					Layers:         curChain,
+					ActiveRelPaths: ev.ClientCtx.ActiveRelPaths,
+					NestedChildren: ev.ClientCtx.NestedSubScopes,
+				})
+			}
+		} else {
+			seen := make(map[string]bool)
+			defRole := "cwd"
+			if len(ev.ClientCtx.CanonicalScopes) > 1 {
+				defRole = "workspace"
+			}
+			for _, raw := range ev.ClientCtx.CanonicalScopes {
+				sc := domain.NormalizeScope(raw)
+				if sc != "" && !seen[sc] {
+					seen[sc] = true
+					targets = append(targets, hookWorkspaceTarget{
+						Scope:  sc,
+						Layers: []domain.ScopeLayer{{Scope: sc, Role: defRole}},
+					})
+				}
 			}
 		}
 		if len(targets) > 0 {
 			return targets, resolveHookSessionID(ctx, ev, targets[0].Scope)
 		}
 	}
+
 	if ev.Scope != "" {
 		sc := domain.NormalizeScope(ev.Scope)
-		cwd := domain.FirstNonEmpty(ev.Cwd, fallbackCwd)
 		if len(ev.Raw.WorkspacePaths) > 0 {
 			for _, wp := range ev.Raw.WorkspacePaths {
-				wsc, wrepo := scopeAndRepoFromPath(wp)
+				layers, wsc, wroot := chainLayersFromPath(ctx, wp, "workspace")
 				if wsc == sc {
-					return []hookWorkspaceTarget{{Scope: sc, RepoDir: wrepo, RootDir: domain.FirstNonEmpty(wrepo, filepath.Clean(wp))}}, resolveHookSessionID(ctx, ev, sc)
+					repo := git.ResolveRoot(wroot)
+					sid := resolveHookSessionID(ctx, ev, sc)
+					return []hookWorkspaceTarget{{
+						Scope:          sc,
+						RepoDir:        repo,
+						RootDir:        domain.FirstNonEmpty(repo, filepath.Clean(wp)),
+						Layers:         layers,
+						ActiveRelPaths: computeActiveRelPaths(layers, cwd, ev.TargetPaths, wroot),
+					}}, sid
 				}
 			}
 			if cwd == "" {
@@ -81,47 +262,148 @@ func resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEvent, fallback
 		if root == "" && cwd != "" && domain.IsValidProjectDir(cwd) {
 			root = filepath.Clean(cwd)
 		}
-		return []hookWorkspaceTarget{{Scope: sc, RepoDir: repo, RootDir: root}}, resolveHookSessionID(ctx, ev, sc)
+		var layers []domain.ScopeLayer
+		if s != nil && s.mem != nil && strings.HasPrefix(sc, "project:") {
+			layers = s.mem.ExpandProjectScopeChain(ctx, sc, repo)
+		} else {
+			layers = []domain.ScopeLayer{{Scope: sc, Role: "target", RepoDir: repo}}
+		}
+		sid := resolveHookSessionID(ctx, ev, sc)
+		return []hookWorkspaceTarget{{
+			Scope:          sc,
+			RepoDir:        repo,
+			RootDir:        root,
+			Layers:         layers,
+			ActiveRelPaths: computeActiveRelPaths(layers, cwd, ev.TargetPaths, root),
+		}}, sid
 	}
 
-	seen := make(map[string]bool)
 	var targets []hookWorkspaceTarget
-	addPath := func(raw string) {
-		sc, repo := scopeAndRepoFromPath(raw)
-		if sc == "" || seen[sc] {
+	seenTree := make(map[string]int)
+	addWorkspacePath := func(raw string, leafRole string) {
+		layers, leafScope, leafRoot := chainLayersFromPath(ctx, raw, leafRole)
+		if leafScope == "" || len(layers) == 0 {
 			return
 		}
-		seen[sc] = true
-		root := repo
-		if root == "" && domain.IsValidProjectDir(raw) {
-			root = filepath.Clean(raw)
+		outerKey := layers[0].Scope
+		if layers[0].RepoDir != "" {
+			outerKey = filepath.Clean(layers[0].RepoDir)
 		}
-		targets = append(targets, hookWorkspaceTarget{Scope: sc, RepoDir: repo, RootDir: root})
+		repo := git.ResolveRoot(leafRoot)
+		if idx, exists := seenTree[outerKey]; exists {
+			merged := mergeSessionAndCurrentLayers(targets[idx].Layers, layers)
+			targets[idx].Layers = merged
+			targets[idx].Scope = leafScope
+			if repo != "" {
+				targets[idx].RepoDir = repo
+			}
+			if leafRoot != "" {
+				targets[idx].RootDir = leafRoot
+			}
+			return
+		}
+		seenTree[outerKey] = len(targets)
+		targets = append(targets, hookWorkspaceTarget{
+			Scope:   leafScope,
+			RepoDir: repo,
+			RootDir: leafRoot,
+			Layers:  layers,
+		})
 	}
 
 	for _, wp := range ev.Raw.WorkspacePaths {
-		addPath(wp)
+		addWorkspacePath(wp, "workspace")
 	}
-	if len(targets) == 0 {
-		cwd := domain.FirstNonEmpty(ev.Cwd, fallbackCwd)
-		if cwd == "" && !domain.IsServerMode(ctx) {
-			if wd, err := os.Getwd(); err == nil {
-				cwd = wd
+	if cwd != "" {
+		if len(targets) == 0 {
+			addWorkspacePath(cwd, "cwd")
+		} else {
+			cwdLayers, cwdLeaf, cwdRoot := chainLayersFromPath(ctx, cwd, "cwd")
+			if len(cwdLayers) > 0 {
+				outerKey := cwdLayers[0].Scope
+				if cwdLayers[0].RepoDir != "" {
+					outerKey = filepath.Clean(cwdLayers[0].RepoDir)
+				}
+				if idx, exists := seenTree[outerKey]; exists {
+					targets[idx].Layers = mergeSessionAndCurrentLayers(targets[idx].Layers, cwdLayers)
+					targets[idx].Scope = cwdLeaf
+					if r := git.ResolveRoot(cwdRoot); r != "" {
+						targets[idx].RepoDir = r
+						targets[idx].RootDir = r
+					}
+				}
 			}
 		}
-		if cwd != "" {
-			addPath(cwd)
-		}
 	}
 	if len(targets) == 0 {
-		targets = append(targets, hookWorkspaceTarget{Scope: domain.DefaultScope()})
+		def := domain.DefaultScope()
+		targets = append(targets, hookWorkspaceTarget{
+			Scope:  def,
+			Layers: []domain.ScopeLayer{{Scope: def}},
+		})
 	}
-	return targets, resolveHookSessionID(ctx, ev, targets[0].Scope)
+
+	sid := resolveHookSessionID(ctx, ev, targets[0].Scope)
+
+	if s != nil && s.mem != nil && ev.SessionID != "" && len(targets) == 1 && !domain.IsServerMode(ctx) {
+		isFreshStart := ev.Phase == domain.HookPhaseSessionStart && !strings.EqualFold(strings.TrimSpace(ev.Source), "compact")
+		if isFreshStart {
+			s.mem.RecordSessionWorkspaceLayers(ctx, ev.SessionID, targets[0].Layers, true)
+			if len(targets[0].Layers) == 1 && targets[0].Layers[0].RepoDir != "" {
+				if children := git.DiscoverNestedRepos(ctx, targets[0].Layers[0].RepoDir); len(children) > 0 {
+					targets[0].Layers[0].Role = "root"
+					targets[0].NestedChildren = children
+				}
+			}
+		} else {
+			if ev.Phase == domain.HookPhaseSubagentStart && ev.ParentSessionID != "" && ev.ParentSessionID != ev.SessionID {
+				parentLayers := s.mem.LoadSessionWorkspaceLayers(ctx, ev.ParentSessionID)
+				var parentAnchors []domain.ScopeLayer
+				for _, pl := range parentLayers {
+					if pl.Role == "anchor" {
+						parentAnchors = append(parentAnchors, pl)
+					}
+				}
+				if len(parentAnchors) > 0 {
+					s.mem.RecordSessionWorkspaceLayers(ctx, ev.SessionID, parentAnchors, true)
+				}
+			}
+			stored := s.mem.LoadSessionWorkspaceLayers(ctx, ev.SessionID)
+			if len(stored) > 0 {
+				targets[0].Layers = mergeSessionAndCurrentLayers(stored, targets[0].Layers)
+			}
+			if ev.Phase == domain.HookPhaseTurn || ev.Phase == domain.HookPhaseSessionStart || ev.Phase == domain.HookPhaseSubagentStart {
+				s.mem.RecordSessionWorkspaceLayers(ctx, ev.SessionID, targets[0].Layers, false)
+			}
+			if len(targets[0].Layers) > 0 && targets[0].Layers[0].RepoDir != "" {
+				if children := git.DiscoverNestedRepos(ctx, targets[0].Layers[0].RepoDir); len(children) > 0 {
+					if len(targets[0].Layers) == 1 {
+						targets[0].Layers[0].Role = "root"
+					}
+					targets[0].NestedChildren = children
+				}
+			}
+		}
+	}
+
+	for i := range targets {
+		targets[i].ActiveRelPaths = computeActiveRelPaths(targets[i].Layers, cwd, ev.TargetPaths, targets[i].RootDir)
+	}
+	return targets, sid
 }
 
-func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets []hookWorkspaceTarget, fallbackCwd string) hookWorkspaceTarget {
+func (s *Service) resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets []hookWorkspaceTarget, fallbackCwd string) hookWorkspaceTarget {
 	if ev.ClientCtx != nil && strings.TrimSpace(ev.ClientCtx.TargetScope) != "" {
-		return hookWorkspaceTarget{Scope: domain.NormalizeScope(ev.ClientCtx.TargetScope)}
+		sc := domain.NormalizeScope(ev.ClientCtx.TargetScope)
+		layers := ev.ClientCtx.TargetScopeLayers
+		if len(layers) == 0 {
+			layers = []domain.ScopeLayer{{Scope: sc, Role: "target"}}
+		}
+		return hookWorkspaceTarget{
+			Scope:          sc,
+			Layers:         layers,
+			ActiveRelPaths: ev.ClientCtx.ActiveRelPaths,
+		}
 	}
 	fallback := targets[0]
 	cwd := domain.FirstNonEmpty(ev.Cwd, fallbackCwd)
@@ -129,6 +411,7 @@ func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets
 	if cleanTool == "" {
 		return fallback
 	}
+	allPaths := append([]string{cleanTool}, ev.TargetPaths...)
 	if ev.Scope != "" {
 		fbRoot := domain.FirstNonEmpty(fallback.RootDir, fallback.RepoDir)
 		if fbRoot == "" {
@@ -136,11 +419,18 @@ func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets
 		}
 		cleanFB := filepath.Clean(fbRoot)
 		if cleanTool == cleanFB || strings.HasPrefix(cleanTool, cleanFB+string(filepath.Separator)) {
+			fallback.ActiveRelPaths = computeActiveRelPaths(fallback.Layers, cwd, allPaths, fbRoot)
 			return fallback
 		}
 	}
-	if sc, repo := git.CanonicalScope(ctx, filepath.Dir(cleanTool)); sc != "" {
-		return hookWorkspaceTarget{Scope: sc, RepoDir: repo, RootDir: repo}
+	if layers, sc, repo := chainLayersFromPath(ctx, filepath.Dir(cleanTool), "target"); sc != "" && git.ResolveRoot(repo) != "" {
+		return hookWorkspaceTarget{
+			Scope:          sc,
+			RepoDir:        repo,
+			RootDir:        repo,
+			Layers:         layers,
+			ActiveRelPaths: computeActiveRelPaths(layers, cwd, allPaths, repo),
+		}
 	}
 
 	type refEntry struct {
@@ -174,17 +464,33 @@ func resolveGuardrailTarget(ctx context.Context, ev NormalizedHookEvent, targets
 		cleanWP := entry.dir
 		if cleanTool == cleanWP || strings.HasPrefix(cleanTool, cleanWP+string(filepath.Separator)) {
 			if entry.preset != nil && entry.preset.Scope != "" {
-				return *entry.preset
+				cp := *entry.preset
+				cp.ActiveRelPaths = computeActiveRelPaths(cp.Layers, cwd, allPaths, cleanWP)
+				return cp
 			}
-			if sc, repo := scopeAndRepoFromPath(cleanWP); sc != "" {
-				return hookWorkspaceTarget{Scope: sc, RepoDir: repo, RootDir: domain.FirstNonEmpty(repo, cleanWP)}
+			if layers, sc, root := chainLayersFromPath(ctx, cleanWP, "target"); sc != "" {
+				repo := git.ResolveRoot(root)
+				return hookWorkspaceTarget{
+					Scope:          sc,
+					RepoDir:        repo,
+					RootDir:        domain.FirstNonEmpty(repo, cleanWP),
+					Layers:         layers,
+					ActiveRelPaths: computeActiveRelPaths(layers, cwd, allPaths, cleanWP),
+				}
 			}
 		}
 	}
 
 	if sibScope, sibRoot := domain.InferSiblingProjectRoot(cleanTool, refDirs); sibScope != "" {
-		return hookWorkspaceTarget{Scope: sibScope, RootDir: sibRoot}
+		layers := []domain.ScopeLayer{{Scope: sibScope, Role: "target", RepoDir: git.ResolveRoot(sibRoot)}}
+		return hookWorkspaceTarget{
+			Scope:          sibScope,
+			RootDir:        sibRoot,
+			Layers:         layers,
+			ActiveRelPaths: computeActiveRelPaths(layers, cwd, allPaths, sibRoot),
+		}
 	}
+	fallback.ActiveRelPaths = computeActiveRelPaths(fallback.Layers, cwd, allPaths, fallback.RootDir)
 	return fallback
 }
 
@@ -212,16 +518,16 @@ func (s *Service) ExecuteHook(ctx context.Context, mode string, rawStdin []byte,
 			}
 		}
 	}
-	targets, sid := resolveHookWorkspaces(ctx, ev, fallbackCwd)
+	targets, sid := s.resolveHookWorkspaces(ctx, ev, fallbackCwd)
 	codec := codecForAgent(ev.Agent)
 
 	switch ev.Phase {
-	case domain.HookPhaseSessionStart, domain.HookPhaseTurn:
+	case domain.HookPhaseSessionStart, domain.HookPhaseSubagentStart, domain.HookPhaseTurn:
 		return s.runContextHook(ctx, ev, codec, targets, sid)
 	case domain.HookPhasePreTool, domain.HookPhasePreCommit:
-		target := resolveGuardrailTarget(ctx, ev, targets, fallbackCwd)
-		return s.runGuardrailHook(ctx, ev, codec, target.Scope, target.RepoDir, target.RootDir, sid)
-	case domain.HookPhaseStop:
+		target := s.resolveGuardrailTarget(ctx, ev, targets, fallbackCwd)
+		return s.runGuardrailHook(ctx, ev, codec, target, sid)
+	case domain.HookPhaseStop, domain.HookPhaseSubagentStop:
 		return s.runStopHook(ctx, ev, codec, sid, fallbackCwd)
 	case domain.HookPhaseSessionEnd:
 		return codec.FormatEmpty()
@@ -241,12 +547,28 @@ func buildTargetsStateSig(targets []hookWorkspaceTarget) string {
 		if i > 0 {
 			sb.WriteByte('|')
 		}
-		sb.WriteString(t.Scope)
-		if t.RepoDir != "" {
-			if info, err := os.Stat(filepath.Join(t.RepoDir, ".praxis", "TEAM_RULES.md")); err == nil {
-				fmt.Fprintf(&sb, "@%d:%d", info.ModTime().UnixNano(), info.Size())
-			} else {
-				sb.WriteString("@none")
+		layers := t.Layers
+		if len(layers) == 0 {
+			layers = []domain.ScopeLayer{{Scope: t.Scope, RepoDir: t.RepoDir}}
+		}
+		for j, l := range layers {
+			if j > 0 {
+				sb.WriteByte('>')
+			}
+			sb.WriteString(l.Scope)
+			if l.RepoDir != "" {
+				if info, err := os.Stat(filepath.Join(l.RepoDir, ".praxis", "TEAM_RULES.md")); err == nil {
+					fmt.Fprintf(&sb, "@%d:%d", info.ModTime().UnixNano(), info.Size())
+				} else {
+					sb.WriteString("@none")
+				}
+			}
+			if rels := t.ActiveRelPaths[domain.NormalizeScope(l.Scope)]; len(rels) > 0 {
+				cp := append([]string(nil), rels...)
+				sort.Strings(cp)
+				sb.WriteByte('[')
+				sb.WriteString(strings.Join(cp, ","))
+				sb.WriteByte(']')
 			}
 		}
 	}
@@ -254,8 +576,8 @@ func buildTargetsStateSig(targets []hookWorkspaceTarget) string {
 }
 
 func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, targets []hookWorkspaceTarget, sid string) (string, int, error) {
-	isStart := ev.Phase == domain.HookPhaseSessionStart
-	if isStart {
+	isStart := ev.Phase == domain.HookPhaseSessionStart || ev.Phase == domain.HookPhaseSubagentStart
+	if ev.Phase == domain.HookPhaseSessionStart {
 		s.MaybeRunAutoRetention(ctx)
 	}
 
@@ -279,14 +601,12 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 		setupMsg = s.ConsumeEngineSetupOffer(ctx, sid, readinessReason)
 	}
 
-	scopeNames := make([]string, 0, len(targets))
 	var bodyParts []string
 	anyNewFacts := false
 	anySyncMsg := false
 	allTargetsOK := true
 
 	for idx, t := range targets {
-		scopeNames = append(scopeNames, t.Scope)
 		parts, hasNew, hasSync, ok := s.collectTargetContext(ctx, sid, idx, len(targets), t, ev.SessionID, ev.Prompt, combinedTask, isStart, engineReady, refreshSession, ev.ClientCtx)
 		if !ok {
 			allTargetsOK = false
@@ -310,7 +630,7 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 	if !isStart && !anyNewFacts && !anySyncMsg {
 		return codec.FormatEmpty()
 	}
-	return codec.FormatContext(formatContextBody(isStart, compacted, scopeNames, bodyParts))
+	return codec.FormatContext(formatContextBody(isStart, compacted, targets, bodyParts))
 }
 
 func (s *Service) prepareContextTurn(ctx context.Context, ev NormalizedHookEvent, sid string, isStart bool) (context.Context, string, bool) {
@@ -329,6 +649,17 @@ func (s *Service) prepareContextTurn(ctx context.Context, ev NormalizedHookEvent
 	return ctx, combinedTask, compacted
 }
 
+func formatNestedSubScopesLine(children []domain.NestedScopeInfo) string {
+	if len(children) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(children))
+	for _, c := range children {
+		parts = append(parts, fmt.Sprintf("%s (%s)", c.RelDir, c.Scope))
+	}
+	return "[Nested sub-scopes: " + strings.Join(parts, ", ") + "]"
+}
+
 func (s *Service) collectTargetContext(
 	ctx context.Context,
 	sid string,
@@ -338,60 +669,93 @@ func (s *Service) collectTargetContext(
 	isStart, engineReady, refreshSession bool,
 	clientCtx *domain.ClientHookContext,
 ) ([]string, bool, bool, bool) {
+	layers := t.Layers
+	if len(layers) == 0 {
+		layers = []domain.ScopeLayer{{Scope: t.Scope, RepoDir: t.RepoDir}}
+	}
+
 	localCtx, localCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	s.rememberRepo(localCtx, t.Scope, t.RepoDir)
-	if explicitSID != "" {
-		if !isStart && rawUserPrompt != "" {
-			s.mem.RecordTurnState(localCtx, explicitSID, t.Scope, rawUserPrompt)
-		} else {
-			s.mem.TouchTurnSession(localCtx, explicitSID, t.Scope)
+	for _, l := range layers {
+		s.rememberRepo(localCtx, l.Scope, l.RepoDir)
+		if explicitSID != "" {
+			if !isStart && rawUserPrompt != "" {
+				s.mem.RecordTurnState(localCtx, explicitSID, l.Scope, rawUserPrompt)
+			} else {
+				s.mem.TouchTurnSession(localCtx, explicitSID, l.Scope)
+			}
 		}
 	}
 	localCancel()
 
-	var rpConflictMsg, syncMsg, onboardMsg, hookMsg string
-	if s.rp != nil && strings.HasPrefix(t.Scope, "project:") {
-		rpConflictMsg, _ = s.rp.SyncTurnNotice(ctx, t.Scope, t.RepoDir)
-		rpConflictMsg = strings.TrimSpace(rpConflictMsg)
-	}
-	hookMsg = s.EnsureRepoPreCommitHook(ctx, sid, t.Scope, t.RepoDir, true)
 	autoGitSync := s.mem.IsAutoGitSyncEnabled()
-	if !autoGitSync && s.prog != nil {
-		if clientCtx != nil && len(clientCtx.GitCommitsByScope[t.Scope]) > 0 {
-			_ = s.prog.AutoSyncProgressCommitsFromPayload(ctx, t.Scope, clientCtx.GitHeadByScope[t.Scope], clientCtx.GitCommitsByScope[t.Scope])
-		} else if t.RepoDir != "" {
-			_ = s.prog.AutoSyncProgressCommits(ctx, t.Scope, t.RepoDir)
-		}
-	}
 	qTask := ""
 	if engineReady {
 		qTask = combinedTask
-		if autoGitSync {
-			syncMsg = strings.TrimSpace(s.mem.AutoSyncRepo(ctx, sid, t.Scope, t.RepoDir, isStart))
-			if !isStart && strings.Contains(syncMsg, "(0 rule changes)") {
-				syncMsg = ""
+	}
+
+	var auxNotices []string
+	hasProjectLayer := false
+	for _, l := range layers {
+		lScope := domain.NormalizeScope(l.Scope)
+		if strings.HasPrefix(lScope, "project:") {
+			hasProjectLayer = true
+		}
+		if s.rp != nil && strings.HasPrefix(lScope, "project:") {
+			if rpMsg, _ := s.rp.SyncTurnNotice(ctx, lScope, l.RepoDir); strings.TrimSpace(rpMsg) != "" {
+				auxNotices = append(auxNotices, strings.TrimSpace(rpMsg))
+			}
+		}
+		if hm := s.EnsureRepoPreCommitHook(ctx, sid, lScope, l.RepoDir, true); hm != "" {
+			auxNotices = append(auxNotices, hm)
+		}
+		if !autoGitSync && s.prog != nil {
+			if clientCtx != nil && len(clientCtx.GitCommitsByScope[lScope]) > 0 {
+				_ = s.prog.AutoSyncProgressCommitsFromPayload(ctx, lScope, clientCtx.GitHeadByScope[lScope], clientCtx.GitCommitsByScope[lScope])
+			} else if l.RepoDir != "" {
+				_ = s.prog.AutoSyncProgressCommits(ctx, lScope, l.RepoDir)
+			}
+		}
+		if engineReady && autoGitSync {
+			sm := strings.TrimSpace(s.mem.AutoSyncRepo(ctx, sid, lScope, l.RepoDir, isStart))
+			if !isStart && strings.Contains(sm, "(0 rule changes)") {
+				sm = ""
+			}
+			if sm != "" {
+				auxNotices = append(auxNotices, sm)
 			}
 		}
 	}
 
 	qRefresh := refreshSession && targetIdx == 0
-	qOut, err := s.mem.QuerySessionMemory(ctx, sid, qTask, "", t.Scope, qRefresh)
-	partialMsg := ""
-	if !isStart {
-		partialMsg = strings.TrimSpace(s.mem.ConsumeTurnPartialNotice(ctx, sid, t.Scope))
-	}
-	if engineReady {
-		onboardMsg = s.ConsumeOnboardingOffer(ctx, sid, t.Scope)
-	}
-	if err != nil {
-		var fallbackParts []string
-		for _, m := range []string{rpConflictMsg, hookMsg, partialMsg} {
-			if m != "" {
-				fallbackParts = append(fallbackParts, m)
+	qOut, err := s.mem.QuerySessionMemoryChain(ctx, sid, qTask, "", memory.ChainLoadOptions{
+		Layers:         layers,
+		IncludeGlobal:  hasProjectLayer,
+		FilterPaths:    true,
+		ActiveRelPaths: t.ActiveRelPaths,
+	}, qRefresh)
+
+	for _, l := range layers {
+		lScope := domain.NormalizeScope(l.Scope)
+		if !isStart {
+			if pm := strings.TrimSpace(s.mem.ConsumeTurnPartialNotice(ctx, sid, lScope)); pm != "" {
+				auxNotices = append(auxNotices, pm)
 			}
 		}
-		if len(fallbackParts) > 0 {
-			return fallbackParts, false, true, false
+	}
+	if engineReady {
+		if om := s.ConsumeOnboardingOffer(ctx, sid, t.Scope); om != "" {
+			auxNotices = append(auxNotices, om)
+		}
+	}
+	if refreshSession && len(t.NestedChildren) > 0 {
+		if nm := formatNestedSubScopesLine(t.NestedChildren); nm != "" {
+			auxNotices = append(auxNotices, nm)
+		}
+	}
+
+	if err != nil {
+		if len(auxNotices) > 0 {
+			return auxNotices, false, true, false
 		}
 		return nil, false, false, false
 	}
@@ -400,7 +764,7 @@ func (s *Service) collectTargetContext(
 	hasNew := !strings.HasPrefix(qOut, "No new memories") &&
 		!strings.HasPrefix(qOut, "No active") &&
 		!strings.HasPrefix(qOut, "No relevant memories")
-	hasSync := syncMsg != "" || rpConflictMsg != "" || onboardMsg != "" || partialMsg != "" || hookMsg != ""
+	hasSync := len(auxNotices) > 0
 
 	var parts []string
 	if hasNew || (isStart && totalTargets == 1) {
@@ -408,11 +772,7 @@ func (s *Service) collectTargetContext(
 	} else if isStart && totalTargets > 1 && !strings.HasPrefix(qOut, "No active memories") {
 		parts = append(parts, fmt.Sprintf("### Scope `%s`\n%s", t.Scope, qOut))
 	}
-	for _, msg := range []string{rpConflictMsg, syncMsg, hookMsg, onboardMsg, partialMsg} {
-		if msg != "" {
-			parts = append(parts, msg)
-		}
-	}
+	parts = append(parts, auxNotices...)
 	return parts, hasNew, hasSync, true
 }
 

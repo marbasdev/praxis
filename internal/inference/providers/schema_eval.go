@@ -334,13 +334,14 @@ func (e *schemaEvaluator) VerifyPlan(ctx context.Context, proposedPlan string, r
 - First write "a_verdict": inspect the specific command/diff against the Rules and state "COMPLIES: <why allowed/unrelated/confirmed>" unless an unambiguous direct conflict exists ("VIOLATES #<id>: <exact conflict>").
 - Match rule scope to action type: for shell commands (e.g. Bash/run_command), only flag rules governing shell, git, or workflow execution—never apply internal source-code structure or package implementation rules unless the Proposed Plan is a code edit/diff.
 - Distinguish hard prohibitions from confirmation gates: set "requires_confirm": true ONLY when the rule explicitly gates the action upon prior user confirmation/approval (e.g. "do not merge/push/delete without user confirmation") AND Turn Context does not yet show the user instructing or approving that action; set "requires_confirm": false for unconditional rule violations.
+- Scope precedence: rules are ordered from outer/general scope to inner/specific scope; if a more specific inner project rule explicitly specializes or overrides an outer/global rule on the same topic, follow the inner rule and do not flag the outer rule.
 - If "a_verdict" starts with "COMPLIES", or if the action is compatible, unrelated, partial/preparatory, uncertain, or already instructed/confirmed/overridden by the user in Turn Context, return an EMPTY "violations" array; otherwise include only directly triggered rules with honest "probability" (0.00-1.00; >= 0.80 only for clear direct match) and "confidence" (0.00-1.00).
 Rules:
 `)
 	ruleMap := make(map[int64]domain.Fact, len(rules))
 	for _, r := range rules {
 		ruleMap[r.ID] = r
-		fmt.Fprintf(&sb, "[#%d] (%s) %s\n", r.ID, r.Category, r.Content)
+		fmt.Fprintf(&sb, "[#%d] (%s / %s) %s\n", r.ID, r.Scope, r.Category, r.Content)
 	}
 	fmt.Fprintf(&sb, "\nProposed Plan:\n%s\n", proposedPlan)
 	d := e.tr.Dialect()

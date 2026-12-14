@@ -176,8 +176,12 @@ type HookDiffSection struct {
 // never need filesystem access to the client's machine.
 type ClientHookContext struct {
 	CanonicalScopes         []string                    `json:"canonical_scopes,omitempty"`
+	ScopeLayers             []ScopeLayer                `json:"scope_layers,omitempty"`
 	TargetScope             string                      `json:"target_scope,omitempty"`
+	TargetScopeLayers       []ScopeLayer                `json:"target_scope_layers,omitempty"`
 	TargetRelPath           string                      `json:"target_rel_path,omitempty"`
+	NestedSubScopes         []NestedScopeInfo           `json:"nested_sub_scopes,omitempty"`
+	ActiveRelPaths          map[string][]string         `json:"active_rel_paths,omitempty"`
 	RemoteManagedEdit       bool                        `json:"remote_managed_edit,omitempty"`
 	TranscriptAssistantTail string                      `json:"transcript_assistant_tail,omitempty"`
 	DiffSections            []HookDiffSection           `json:"diff_sections,omitempty"`

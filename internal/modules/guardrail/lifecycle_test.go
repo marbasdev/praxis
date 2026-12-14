@@ -243,6 +243,86 @@ func TestMultiWorkspaceHookZeroInferenceAndSoftPreferenceGuard(t *testing.T) {
 		[]byte(`{"workspacePaths":["/tmp/fast"],"toolCall":{"name":"edit_file","args":{"Path":"handler.go","Target":"// 필수규칙 JSON API\noldVar := 1","Replacement":"// 필수규칙 JSON API\nnewVar := 2"}}}`), ""); ctxEditCode != 0 || ctxEditOut != `{"decision":"allow"}` {
 		t.Fatalf("expected unchanged Target context line in edit_file not to trigger VerifyPlan overlap, got code=%d out=%s", ctxEditCode, ctxEditOut)
 	}
+
+	nestedEval := &testkit.StubEval{
+		Decision:      testkit.InsertDecision("architecture", "invariant"),
+		ViolateSubstr: "FORBIDDEN_ROOT_DIRECT_SQL",
+	}
+	stNested := newTestStack(t, "", nestedEval)
+	nestBase := t.TempDir()
+	tcgRoot := filepath.Join(nestBase, "tcg-chess")
+	clientRepo := filepath.Join(tcgRoot, "client")
+	serverRepo := filepath.Join(tcgRoot, "server")
+	battleRepo := filepath.Join(tcgRoot, "battle")
+	unrelatedRepo := filepath.Join(nestBase, "base-server")
+	for _, d := range []string{tcgRoot, clientRepo, serverRepo, battleRepo, unrelatedRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		testkit.RunGit(t, d, "init")
+	}
+	testkit.RunGit(t, serverRepo, "remote", "add", "origin", "git@github.com:acme/tcg-chess-server.git")
+	testkit.RunGit(t, battleRepo, "remote", "add", "origin", "git@github.com:acme/tcg-chess-battle.git")
+
+	_, _ = stNested.mem.CommitMemory(ctx, "Global rule: never hardcode credentials", "security", "global")
+	_, _ = stNested.mem.CommitMemory(ctx, "Root rule: never run FORBIDDEN_ROOT_DIRECT_SQL outside infra", "architecture", "project:tcg-chess")
+	_, _ = stNested.mem.CommitMemoryFull(ctx, "Root path-scoped client rule: use graphics.gd frame loop", "architecture", "render", "", "project:tcg-chess", memory.CommitOptions{Paths: []string{"client/**"}})
+	_, _ = stNested.mem.CommitMemory(ctx, "Client rule: keep UI draw calls batched", "architecture", "project:client")
+	_, _ = stNested.mem.CommitMemory(ctx, "Server rule: enforce tick rate limit", "architecture", "project:tcg-chess-server")
+	_, _ = stNested.mem.CommitMemory(ctx, "Battle rule: deterministic PRNG seed", "architecture", "project:tcg-chess-battle")
+
+	// AC1: Start at root -> cd to client -> compact in client restores global + root + client
+	outRootStart, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","cwd":%q}`, tcgRoot)), "")
+	if err != nil || !strings.Contains(outRootStart, "Root rule:") || !strings.Contains(outRootStart, "Nested sub-scopes:") || strings.Contains(outRootStart, "Client rule:") || strings.Contains(outRootStart, "graphics.gd") {
+		t.Fatalf("AC1 root start mismatch: err=%v out=\n%s", err, outRootStart)
+	}
+	outClientTurn, _, err := stNested.gr.ExecuteHook(ctx, "claude-turn", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","cwd":%q,"prompt":"fix UI"}`, clientRepo)), "")
+	if err != nil || !strings.Contains(outClientTurn, "Client rule:") || !strings.Contains(outClientTurn, "graphics.gd") || !strings.Contains(outClientTurn, "project:tcg-chess(root) + project:client(cwd)") || strings.Contains(outClientTurn, "Server rule:") {
+		t.Fatalf("AC1 cd client turn mismatch: err=%v out=\n%s", err, outClientTurn)
+	}
+	outClientCompact, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","cwd":%q,"source":"compact"}`, clientRepo)), "")
+	if err != nil || !strings.Contains(outClientCompact, "Global rule:") || !strings.Contains(outClientCompact, "Root rule:") || !strings.Contains(outClientCompact, "Client rule:") || !strings.Contains(outClientCompact, "graphics.gd") {
+		t.Fatalf("AC1 post-compact restore lost ancestor rules: err=%v out=\n%s", err, outClientCompact)
+	}
+
+	// AC2, AC3, AC4: Direct start in client, server (excludes client/battle), and unrelated repo
+	outDirectClient, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac2","cwd":%q}`, clientRepo)), "")
+	if err != nil || !strings.Contains(outDirectClient, "Root rule:") || !strings.Contains(outDirectClient, "Client rule:") || strings.Contains(outDirectClient, "Battle rule:") {
+		t.Fatalf("AC2 direct client start mismatch: err=%v out=\n%s", err, outDirectClient)
+	}
+	outServerStart, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac3","cwd":%q}`, serverRepo)), "")
+	if err != nil || !strings.Contains(outServerStart, "Root rule:") || !strings.Contains(outServerStart, "Server rule:") || strings.Contains(outServerStart, "Client rule:") || strings.Contains(outServerStart, "Battle rule:") || strings.Contains(outServerStart, "graphics.gd") {
+		t.Fatalf("AC3 server start leaked sibling or client/** rules: err=%v out=\n%s", err, outServerStart)
+	}
+	outUnrelated, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac4","cwd":%q}`, unrelatedRepo)), "")
+	if err != nil || strings.Contains(outUnrelated, "Root rule:") || strings.Contains(outUnrelated, "Client rule:") {
+		t.Fatalf("AC4 unrelated repo leaked tcg-chess rules: err=%v out=\n%s", err, outUnrelated)
+	}
+
+	// Subagent isolation (agent_id) + JIT PreToolUse child rule delivery + ancestor guardrail enforcement
+	outSubStart, _, err := stNested.gr.ExecuteHook(ctx, "claude-subagent-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","agent_id":"sub-worker-1","cwd":%q}`, tcgRoot)), "")
+	if err != nil || !strings.Contains(outSubStart, "Root rule:") {
+		t.Fatalf("expected subagent with shared parent session_id to receive fresh root rules via agent_id isolation, got err=%v out=\n%s", err, outSubStart)
+	}
+	clientFile := filepath.Join(clientRepo, "ui.go")
+	outSubPreTool, preCode, err := stNested.gr.ExecuteHook(ctx, "claude-pretool", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","agent_id":"sub-worker-1","cwd":%q,"tool_name":"Write","tool_input":{"file_path":%q,"content":"package ui\n"}}`, tcgRoot, clientFile)), "")
+	if err != nil || preCode != 0 || !strings.Contains(outSubPreTool, "Client rule:") || !strings.Contains(outSubPreTool, "graphics.gd") {
+		t.Fatalf("expected first PreToolUse touch on nested client file to deliver JIT client rules, got code=%d err=%v out=\n%s", preCode, err, outSubPreTool)
+	}
+	if err := os.WriteFile(clientFile, []byte("package ui\n// FORBIDDEN_ROOT_DIRECT_SQL\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outSubStop, _, err := stNested.gr.ExecuteHook(ctx, "claude-subagent-stop", []byte(fmt.Sprintf(`{"session_id":"sess-ac1","agent_id":"sub-worker-1","cwd":%q}`, tcgRoot)), "")
+	if err != nil || !strings.Contains(outSubStop, `"decision":"block"`) || !strings.Contains(outSubStop, "Root rule:") {
+		t.Fatalf("expected SubagentStop on nested client file to enforce outer root guardrail rule, got err=%v out=\n%s", err, outSubStop)
+	}
+
+	// AC6 (R4): Adding origin remote to ./client auto-links scope_aliases via repo_sync so existing project:client rules are not orphaned
+	testkit.RunGit(t, clientRepo, "remote", "add", "origin", "git@github.com:acme/tcg-chess-client.git")
+	outAfterOrigin, _, err := stNested.gr.ExecuteHook(ctx, "claude-start", []byte(fmt.Sprintf(`{"session_id":"sess-ac6","cwd":%q}`, clientRepo)), "")
+	if err != nil || !strings.Contains(outAfterOrigin, "project:tcg-chess-client") || !strings.Contains(outAfterOrigin, "Client rule:") {
+		t.Fatalf("AC6 expected project:client rules to keep loading after origin remote changed slug to project:tcg-chess-client, got err=%v out=\n%s", err, outAfterOrigin)
+	}
 }
 
 func TestSeparatedProjectProgressLifecycleAndGitSync(t *testing.T) {

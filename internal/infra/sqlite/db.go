@@ -93,6 +93,7 @@ func InitSchema(db *sql.DB) error {
 			category TEXT NOT NULL,
 			sub_category TEXT NOT NULL DEFAULT '',
 			tags TEXT NOT NULL DEFAULT '',
+			paths TEXT NOT NULL DEFAULT '',
 			content TEXT NOT NULL,
 			confidence REAL NOT NULL,
 			pinned INTEGER NOT NULL DEFAULT 0,
@@ -109,6 +110,7 @@ func InitSchema(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN account TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN sub_category TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN paths TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN replaces_text TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE memories ADD COLUMN refine_cursor_log_id INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`UPDATE memories SET account = ? WHERE COALESCE(account, '') = ''`, domain.DefaultAccount())
@@ -223,6 +225,21 @@ func InitSchema(db *sql.DB) error {
 			pending INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS scope_aliases (
+			alias_scope TEXT PRIMARY KEY,
+			canonical_scope TEXT NOT NULL,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_scope_aliases_canonical ON scope_aliases(canonical_scope);
+		CREATE TABLE IF NOT EXISTS session_workspaces (
+			session_id TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'cwd',
+			repo_path TEXT NOT NULL DEFAULT '',
+			seq INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (session_id, scope)
+		);
 		CREATE TABLE IF NOT EXISTS team_rule_states (
 			scope TEXT NOT NULL,
 			rule_key TEXT NOT NULL,
@@ -327,6 +344,7 @@ func SweepTransientSessionTables(ctx context.Context, db *sql.DB) {
 	_, _ = db.ExecContext(ctx, `DELETE FROM turn_pending_edits WHERE updated_at < ?`, now.Add(-domain.TurnBaselineTTL).Unix())
 	_, _ = db.ExecContext(ctx, `DELETE FROM onboarding_prompts WHERE updated_at < ?`, now.Add(-6*time.Hour).Unix())
 	_, _ = db.ExecContext(ctx, `DELETE FROM session_compacts WHERE updated_at < ?`, now.Add(-48*time.Hour).Unix())
+	_, _ = db.ExecContext(ctx, `DELETE FROM session_workspaces WHERE updated_at < ?`, now.Add(-48*time.Hour).Unix())
 }
 
 func WithTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {

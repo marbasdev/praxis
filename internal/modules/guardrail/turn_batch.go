@@ -436,6 +436,7 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 		scope     string
 		turnInput string
 		sections  []fileDiffSection
+		filePaths []string
 	}
 	var diffBatches []stopDiffBatch
 	touchedFiles := []string{}
@@ -457,9 +458,12 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 				diffBatches = append(diffBatches, stopDiffBatch{scope: sc})
 			}
 			diffBatches[idx].sections = append(diffBatches[idx].sections, fileDiffSection{Label: ds.Label, Body: ds.Body})
-			if ds.Label != "" && !seenTouched[ds.Label] {
-				seenTouched[ds.Label] = true
-				touchedFiles = append(touchedFiles, ds.Label)
+			if ds.Label != "" {
+				diffBatches[idx].filePaths = append(diffBatches[idx].filePaths, ds.Label)
+				if !seenTouched[ds.Label] {
+					seenTouched[ds.Label] = true
+					touchedFiles = append(touchedFiles, ds.Label)
+				}
 			}
 		}
 	} else {
@@ -484,6 +488,7 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 		multiRoot := len(scopeBatches) > 1 || len(distinctRoots) > 1
 		for _, b := range scopeBatches {
 			var sections []fileDiffSection
+			var batchFilePaths []string
 			scopeTurnInput := ""
 			for _, e := range b.edits {
 				if scopeTurnInput == "" && e.TurnInput != "" {
@@ -495,13 +500,16 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 					continue
 				}
 				sections = append(sections, fileDiffSection{Label: label, Body: diff})
+				if e.FilePath != "" {
+					batchFilePaths = append(batchFilePaths, e.FilePath)
+				}
 				if !seenTouched[label] {
 					seenTouched[label] = true
 					touchedFiles = append(touchedFiles, label)
 				}
 			}
 			if len(sections) > 0 {
-				diffBatches = append(diffBatches, stopDiffBatch{scope: b.scope, turnInput: scopeTurnInput, sections: sections})
+				diffBatches = append(diffBatches, stopDiffBatch{scope: b.scope, turnInput: scopeTurnInput, sections: sections, filePaths: batchFilePaths})
 			} else {
 				s.clearPendingTurnEditsForScope(persistCtx, sid, b.scope)
 			}
@@ -563,7 +571,7 @@ func (s *Service) runStopHook(ctx context.Context, ev NormalizedHookEvent, codec
 			}
 		}
 
-		blocking, vFiles, failClosed, partialMsg := s.verifyStopDiffSections(ctx, persistCtx, ev, sid, b.scope, b.turnInput, b.sections, atRetryCap)
+		blocking, vFiles, failClosed, partialMsg := s.verifyStopDiffSections(ctx, persistCtx, ev, sid, b.scope, b.turnInput, b.sections, b.filePaths, atRetryCap)
 		if len(blocking) > 0 {
 			allBlocking = mergeStopViolations(allBlocking, blocking)
 			blockingScopes = append(blockingScopes, b.scope)
@@ -656,6 +664,7 @@ func (s *Service) verifyStopDiffSections(
 	ev NormalizedHookEvent,
 	sid, scope, scopeTurnInput string,
 	sections []fileDiffSection,
+	filePaths []string,
 	atRetryCap bool,
 ) ([]domain.PlanViolation, []string, bool, string) {
 	if len(sections) == 0 {
@@ -668,6 +677,9 @@ func (s *Service) verifyStopDiffSections(
 	}
 	if evalEvent.SessionID == "" {
 		evalEvent.SessionID = sid
+	}
+	if len(filePaths) > 0 {
+		evalEvent.TargetPaths = filePaths
 	}
 
 	buildChunks := func(budget int) []diffPlanChunk {

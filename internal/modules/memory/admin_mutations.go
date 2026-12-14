@@ -168,10 +168,10 @@ func (s *Service) UndoMemory(ctx context.Context, id int64) (string, error) {
 	return msg, nil
 }
 
-func (s *Service) UpdateMemoryFull(ctx context.Context, id int64, rawScope, category string, subCategory *string, content string, pinned *bool) error {
-	var curScope, curAcc, curCat, curSub, curContent string
+func (s *Service) UpdateMemoryFull(ctx context.Context, id int64, rawScope, category string, subCategory *string, content string, pinned *bool, pathsOpt ...[]string) error {
+	var curScope, curAcc, curCat, curSub, curPaths, curContent string
 	var curPin int
-	if err := s.db.QueryRowContext(ctx, `SELECT scope, COALESCE(account, ''), category, COALESCE(sub_category, ''), content, pinned FROM memories WHERE id = ?`, id).Scan(&curScope, &curAcc, &curCat, &curSub, &curContent, &curPin); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT scope, COALESCE(account, ''), category, COALESCE(sub_category, ''), COALESCE(paths, ''), content, pinned FROM memories WHERE id = ?`, id).Scan(&curScope, &curAcc, &curCat, &curSub, &curPaths, &curContent, &curPin); err != nil {
 		return fmt.Errorf("memory #%d not found", id)
 	}
 	if err := s.checkPersonalOwnership(ctx, id, curScope, curAcc); err != nil {
@@ -218,16 +218,20 @@ func (s *Service) UpdateMemoryFull(ctx context.Context, id int64, rawScope, cate
 	if pinned != nil {
 		pin = boolToInt(*pinned)
 	}
+	pathsStr := curPaths
+	if len(pathsOpt) > 0 && pathsOpt[0] != nil {
+		pathsStr = domain.EncodePathGlobs(pathsOpt[0])
+	}
 	if err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if txt != curContent {
 			_, err := tx.ExecContext(ctx, `
 				UPDATE memories
-				SET scope = ?, account = ?, category = ?, sub_category = ?, content = ?, pinned = ?,
+				SET scope = ?, account = ?, category = ?, sub_category = ?, paths = ?, content = ?, pinned = ?,
 				    refine_cursor_log_id = COALESCE((SELECT MAX(id) FROM guardrail_logs), refine_cursor_log_id)
-				WHERE id = ?`, scope, acc, cat, sub, txt, pin, id)
+				WHERE id = ?`, scope, acc, cat, sub, pathsStr, txt, pin, id)
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE memories SET scope = ?, account = ?, category = ?, sub_category = ?, content = ?, pinned = ? WHERE id = ?`, scope, acc, cat, sub, txt, pin, id)
+		_, err := tx.ExecContext(ctx, `UPDATE memories SET scope = ?, account = ?, category = ?, sub_category = ?, paths = ?, content = ?, pinned = ? WHERE id = ?`, scope, acc, cat, sub, pathsStr, txt, pin, id)
 		return err
 	}); err != nil {
 		return err

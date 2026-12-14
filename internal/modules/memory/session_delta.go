@@ -18,11 +18,11 @@ type matchedItem struct {
 	suffix string
 }
 
-func (s *Service) filterTurnUncheckedCandidates(sessionID, scope, category, taskSig string, candidates []domain.Fact) []domain.Fact {
+func (s *Service) filterTurnUncheckedCandidates(sessionID, category, taskSig string, candidates []domain.Fact) []domain.Fact {
 	if sessionID == "" || taskSig == "" || len(candidates) == 0 {
 		return candidates
 	}
-	key := sessionID + "\x00" + scope + "\x00" + category
+	key := sessionID + "\x00" + category
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.relCache[key]
@@ -39,11 +39,11 @@ func (s *Service) filterTurnUncheckedCandidates(sessionID, scope, category, task
 	return pending
 }
 
-func (s *Service) recordTurnCheckedCandidates(sessionID, scope, category, taskSig string, evaluated []domain.Fact) {
+func (s *Service) recordTurnCheckedCandidates(sessionID, category, taskSig string, evaluated []domain.Fact) {
 	if sessionID == "" || taskSig == "" || len(evaluated) == 0 {
 		return
 	}
-	key := sessionID + "\x00" + scope + "\x00" + category
+	key := sessionID + "\x00" + category
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,16 +319,35 @@ func (s *Service) consumeSessionUpdates(ctx context.Context, sessionID string, i
 }
 
 func (s *Service) QuerySessionMemory(ctx context.Context, sessionID, currentTask, category, rawScope string, refresh bool) (string, error) {
+	scA := domain.NormalizeScope(rawScope)
+	layers := s.ExpandProjectScopeChain(ctx, scA, "")
+	return s.QuerySessionMemoryChain(ctx, sessionID, currentTask, category, ChainLoadOptions{
+		Layers:          layers,
+		Category:        category,
+		IncludeGlobal:   strings.HasPrefix(scA, "project:"),
+		IncludePersonal: strings.HasPrefix(scA, "project:") && s.IncludePersonalInProject(ctx),
+	}, refresh)
+}
+
+func (s *Service) QuerySessionMemoryChain(ctx context.Context, sessionID, currentTask, category string, opts ChainLoadOptions, refresh bool) (string, error) {
 	sessionID = domain.ScopedSessionID(ctx, sessionID)
 	revokedNotice := s.collectRevokedSessionItems(ctx, sessionID, refresh)
-	scA, scB := ScopesFor(rawScope, true)
-	var extraScopes []string
-	if strings.HasPrefix(scA, "project:") && s.IncludePersonalInProject(ctx) {
-		extraScopes = append(extraScopes, "personal")
+	opts.Category = category
+	if len(opts.Layers) > 0 && !opts.IncludePersonal {
+		for _, l := range opts.Layers {
+			if strings.HasPrefix(domain.NormalizeScope(l.Scope), "project:") && s.IncludePersonalInProject(ctx) {
+				opts.IncludePersonal = true
+				break
+			}
+		}
 	}
-	facts, err := s.loadQueryFacts(ctx, scA, scB, category, extraScopes...)
+	facts, baseScopes, err := s.LoadActiveFactsForChain(ctx, opts)
 	if err != nil {
 		return "", err
+	}
+	scopeLabel := domain.DefaultScope()
+	if len(baseScopes) > 0 {
+		scopeLabel = baseScopes[len(baseScopes)-1]
 	}
 	if len(facts) == 0 {
 		if refresh && sessionID != "" {
@@ -338,7 +357,7 @@ func (s *Service) QuerySessionMemory(ctx context.Context, sessionID, currentTask
 		if revokedNotice != "" {
 			return revokedNotice, nil
 		}
-		return fmt.Sprintf("No active memories found for scope [%s].", scA), nil
+		return fmt.Sprintf("No active memories found for scope [%s].", scopeLabel), nil
 	}
 
 	seen := s.snapshotSessionSeen(ctx, sessionID, refresh)
@@ -387,7 +406,7 @@ func (s *Service) QuerySessionMemory(ctx context.Context, sessionID, currentTask
 	hasTaskPrompt := normTask != ""
 	if len(unsentCandidates) > 0 && hasTaskPrompt {
 		taskSig := fmt.Sprintf("%s\x00%.2f\x00%.2f\x00%t", normTask, th.MinRelevance, th.MinRelConfidence, s.IncludePersonalInProject(ctx))
-		toEval := s.filterTurnUncheckedCandidates(sessionID, scA, category, taskSig, unsentCandidates)
+		toEval := s.filterTurnUncheckedCandidates(sessionID, category, taskSig, unsentCandidates)
 		if len(toEval) > 0 {
 			ev := s.router.EvalForTask(ctx, domain.TaskRelevance)
 			if ev == nil {
@@ -401,7 +420,7 @@ func (s *Service) QuerySessionMemory(ctx context.Context, sessionID, currentTask
 					return "", err
 				}
 			} else {
-				s.recordTurnCheckedCandidates(sessionID, scA, category, taskSig, toEval)
+				s.recordTurnCheckedCandidates(sessionID, category, taskSig, toEval)
 				sort.Slice(scored, func(i, j int) bool {
 					if scored[i].Score != scored[j].Score {
 						return scored[i].Score > scored[j].Score
@@ -437,7 +456,7 @@ func (s *Service) QuerySessionMemory(ctx context.Context, sessionID, currentTask
 			return revokedNotice, nil
 		}
 		if !hasTaskPrompt {
-			return fmt.Sprintf("No active pinned memories found for scope [%s] (task rules evaluate on prompt).", scA), nil
+			return fmt.Sprintf("No active pinned memories found for scope [%s] (task rules evaluate on prompt).", scopeLabel), nil
 		}
 		return fmt.Sprintf("No relevant memories matched threshold (Score >= %.2f, Confidence >= %.2f).", th.MinRelevance, th.MinRelConfidence), nil
 	}

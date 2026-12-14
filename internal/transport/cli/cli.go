@@ -186,7 +186,7 @@ func executeArgs(args []string, version string, hooks RuntimeHooks) int {
 	daemonAddr := fs.String("addr", "", "daemon or team server listen address (default 127.0.0.1:18095 / 0.0.0.0:18095)")
 	daemonCtl := fs.String("daemon-ctl", "", "control background daemon: status, start, stop, restart, logs, port")
 	dashAddr := fs.String("dashboard", "", "alias to run unified daemon/dashboard on explicit listen address (e.g. 127.0.0.1:18095)")
-	hookMode := fs.String("hook", "", "execute zero-touch lifecycle hook mode (claude-start, claude-turn, claude-pretool, claude-stop, claude-end, antigravity-start, antigravity-turn, antigravity-pretool, antigravity-stop, git-precommit)")
+	hookMode := fs.String("hook", "", "execute zero-touch lifecycle hook mode (claude-start, claude-turn, claude-pretool, claude-stop, claude-end, claude-compact, claude-subagent-start, claude-subagent-stop, antigravity-start, antigravity-turn, antigravity-pretool, antigravity-stop, git-precommit)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

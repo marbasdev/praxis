@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"praxis/internal/domain"
 	"praxis/internal/infra/git"
+	"praxis/internal/modules/memory"
 )
 
 func (s *Service) evaluateGuardrailViolations(ctx context.Context, plan string, ev NormalizedHookEvent, scope string, minProb float64) (int, []domain.PlanViolation, error) {
@@ -24,19 +26,73 @@ func (s *Service) rememberRepo(ctx context.Context, scope, repoDir string) {
 	}
 	if s.prog != nil {
 		s.prog.RememberRepoPath(ctx, scope, repoDir)
-		return
 	}
 	if s.mem != nil {
 		s.mem.RememberRepoPath(ctx, scope, repoDir)
 	}
 }
 
-func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, scope, repoDir, rootDir, sid string) (string, int, error) {
-	s.rememberRepo(ctx, scope, repoDir)
-	_ = s.EnsureRepoPreCommitHook(ctx, sid, scope, repoDir, false)
-	if s.rp != nil && strings.HasPrefix(scope, "project:") {
-		_, _ = s.rp.SyncTurnNotice(ctx, scope, repoDir)
+func (s *Service) collectJITSubScopeContext(ctx context.Context, ev NormalizedHookEvent, target hookWorkspaceTarget, sid string, newlyAdded []string) string {
+	if ev.Phase != domain.HookPhasePreTool || ev.Agent != "claude" || len(newlyAdded) == 0 || s.mem == nil {
+		return ""
 	}
+	engineReady, _ := s.CheckEngineReadiness(ctx)
+	task := ""
+	if engineReady {
+		task = ev.Prompt
+	}
+	layers := target.Layers
+	if len(layers) == 0 {
+		layers = []domain.ScopeLayer{{Scope: target.Scope, RepoDir: target.RepoDir}}
+	}
+	qOut, err := s.mem.QuerySessionMemoryChain(ctx, sid, task, "", memory.ChainLoadOptions{
+		Layers:         layers,
+		IncludeGlobal:  true,
+		FilterPaths:    true,
+		ActiveRelPaths: target.ActiveRelPaths,
+	}, false)
+	if err != nil {
+		return ""
+	}
+	qOut = strings.TrimSpace(qOut)
+	if qOut == "" ||
+		strings.HasPrefix(qOut, "No new memories") ||
+		strings.HasPrefix(qOut, "No active") ||
+		strings.HasPrefix(qOut, "No relevant memories") {
+		return ""
+	}
+	return formatContextBody(false, false, []hookWorkspaceTarget{target}, []string{qOut})
+}
+
+func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, target hookWorkspaceTarget, sid string) (string, int, error) {
+	scope := target.Scope
+	repoDir := target.RepoDir
+	rootDir := target.RootDir
+	layers := target.Layers
+	if len(layers) == 0 {
+		layers = []domain.ScopeLayer{{Scope: scope, Role: "target", RepoDir: repoDir}}
+	}
+
+	var newlyAddedScopes []string
+	for _, l := range layers {
+		s.rememberRepo(ctx, l.Scope, l.RepoDir)
+		_ = s.EnsureRepoPreCommitHook(ctx, sid, l.Scope, l.RepoDir, false)
+		if s.rp != nil && strings.HasPrefix(l.Scope, "project:") {
+			_, _ = s.rp.SyncTurnNotice(ctx, l.Scope, l.RepoDir)
+		}
+	}
+	if ev.Phase == domain.HookPhasePreTool && ev.SessionID != "" && s.mem != nil && !domain.IsServerMode(ctx) {
+		touchedLayers := make([]domain.ScopeLayer, len(layers))
+		for i, l := range layers {
+			rl := l.Role
+			if rl == "" || rl == "target" {
+				rl = "touched"
+			}
+			touchedLayers[i] = domain.ScopeLayer{Scope: l.Scope, Role: rl, RepoDir: l.RepoDir}
+		}
+		newlyAddedScopes = s.mem.RecordSessionWorkspaceLayers(ctx, ev.SessionID, touchedLayers, false)
+	}
+
 	plan := extractPlanFromEvent(ev)
 	if ev.Phase == domain.HookPhasePreTool && ev.SessionID != "" {
 		s.mem.TouchTurnSession(ctx, ev.SessionID, scope)
@@ -47,11 +103,15 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 			stagedSections = make([]fileDiffSection, 0, len(ev.ClientCtx.StagedDiffs))
 			for _, sf := range ev.ClientCtx.StagedDiffs {
 				stagedSections = append(stagedSections, fileDiffSection{Label: sf.Label, Body: sf.Body})
+				if sf.Label != "" {
+					ev.TargetPaths = append(ev.TargetPaths, sf.Label)
+				}
 			}
 		} else if repoDir != "" {
 			if stagedFiles, err := git.StagedDiffFiles(ctx, repoDir); err == nil && len(stagedFiles) > 0 {
 				stagedSections = make([]fileDiffSection, 0, len(stagedFiles))
 				for _, sf := range stagedFiles {
+					ev.TargetPaths = append(ev.TargetPaths, filepath.Join(repoDir, filepath.FromSlash(sf.Path)))
 					if sf.Binary || sf.Body == "(whitespace/formatting only)" {
 						stagedSections = append(stagedSections, fileDiffSection{
 							Label: sf.Path,
@@ -68,7 +128,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 		}
 	}
 	if plan == "" && len(stagedSections) == 0 {
-		return codec.FormatAllowPreTool()
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
 	}
 	hookStart := time.Now()
 	toolName := ev.ToolName
@@ -111,7 +171,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 		if ev.ClientCtx == nil || !ev.ClientCtx.RemoteManagedEdit {
 			s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
 		}
-		return codec.FormatAllowPreTool()
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
 	}
 
 	var (
@@ -162,7 +222,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 				s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
 			}
 		}
-		return codec.FormatAllowPreTool()
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
 	}
 	if verifyErr != nil {
 		return codec.FormatDenyPreTool("guardrail verification failed under fail-closed policy")

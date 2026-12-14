@@ -429,6 +429,8 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 		Session             string         `json:"session"`
 		ConversationID      string         `json:"conversation_id"`
 		ConversationIDCamel string         `json:"conversationId"`
+		AgentID             string         `json:"agent_id"`
+		AgentIDCamel        string         `json:"agentId"`
 		TranscriptPath      string         `json:"transcript_path"`
 		TranscriptPathCamel string         `json:"transcriptPath"`
 		Cwd                 string         `json:"cwd"`
@@ -480,8 +482,11 @@ func peekHookInput(rawStdin []byte) hookInputPeek {
 	var paths []string
 	paths = append(paths, p.WorkspacePaths...)
 	paths = append(paths, p.WorkspaceRoots...)
+	rawSID := domain.FirstNonEmpty(p.SessionID, p.Session, p.ConversationID, p.ConversationIDCamel)
+	txPath := domain.FirstNonEmpty(p.TranscriptPath, p.TranscriptPathCamel)
+	effSID := domain.EffectiveHookSessionKey(rawSID, domain.FirstNonEmpty(p.AgentID, p.AgentIDCamel), txPath)
 	return hookInputPeek{
-		SessionID:          domain.FirstNonEmpty(p.SessionID, p.Session, p.ConversationID, p.ConversationIDCamel),
+		SessionID:          effSID,
 		Cwd:                domain.FirstNonEmpty(p.Cwd, p.Workspace),
 		WorkspacePaths:     paths,
 		Scope:              strings.TrimSpace(p.Scope),
@@ -607,7 +612,38 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 	repoByScope := make(map[string]string)
 	seenScope := make(map[string]bool)
 
-	addWorkspace := func(raw string) {
+	addWorkspace := func(raw string, leafRole string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		if _, cleanP := domain.ParseRootURI(p); cleanP != "" {
+			p = cleanP
+		}
+		nodes := git.CanonicalScopeChain(ctx, p)
+		if len(nodes) > 0 {
+			for i, n := range nodes {
+				if n.Scope == "" {
+					continue
+				}
+				rl := "ancestor"
+				if i == 0 && len(nodes) > 1 {
+					rl = "root"
+				}
+				if i == len(nodes)-1 {
+					rl = leafRole
+				}
+				if !seenScope[n.Scope] {
+					seenScope[n.Scope] = true
+					cc.CanonicalScopes = append(cc.CanonicalScopes, n.Scope)
+					cc.ScopeLayers = append(cc.ScopeLayers, domain.ScopeLayer{Scope: n.Scope, Role: rl})
+				}
+				if n.Root != "" && repoByScope[n.Scope] == "" {
+					repoByScope[n.Scope] = n.Root
+				}
+			}
+			return
+		}
 		sc, root := resolveClientScopeAndRoot(ctx, raw)
 		if sc == "" {
 			return
@@ -615,6 +651,7 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 		if !seenScope[sc] {
 			seenScope[sc] = true
 			cc.CanonicalScopes = append(cc.CanonicalScopes, sc)
+			cc.ScopeLayers = append(cc.ScopeLayers, domain.ScopeLayer{Scope: sc, Role: leafRole})
 		}
 		if root != "" && repoByScope[sc] == "" {
 			repoByScope[sc] = root
@@ -625,22 +662,24 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 		sc := domain.NormalizeScope(peek.Scope)
 		seenScope[sc] = true
 		cc.CanonicalScopes = append(cc.CanonicalScopes, sc)
+		cc.ScopeLayers = append(cc.ScopeLayers, domain.ScopeLayer{Scope: sc, Role: "target"})
 		if root := git.ResolveRoot(domain.FirstNonEmpty(peek.Cwd, fallbackCwd)); root != "" {
 			repoByScope[sc] = root
 		}
 	}
 	for _, wp := range peek.WorkspacePaths {
-		addWorkspace(wp)
+		addWorkspace(wp, "workspace")
 	}
 	if len(cc.CanonicalScopes) == 0 {
-		addWorkspace(domain.FirstNonEmpty(peek.Cwd, fallbackCwd))
+		addWorkspace(domain.FirstNonEmpty(peek.Cwd, fallbackCwd), "cwd")
 	}
 	if len(cc.CanonicalScopes) == 0 {
 		def := domain.DefaultScope()
 		cc.CanonicalScopes = []string{def}
+		cc.ScopeLayers = []domain.ScopeLayer{{Scope: def}}
 	}
 
-	primaryScope := cc.CanonicalScopes[0]
+	primaryScope := cc.CanonicalScopes[len(cc.CanonicalScopes)-1]
 	targetScope := primaryScope
 	targetRepo := repoByScope[primaryScope]
 	targetRoot := targetRepo
@@ -654,10 +693,28 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 			}
 		}
 		targetAbs = filepath.Clean(tp)
-		if sc, root := git.CanonicalScope(ctx, filepath.Dir(targetAbs)); sc != "" {
-			targetScope = sc
-			targetRepo = root
-			targetRoot = root
+		if nodes := git.CanonicalScopeChain(ctx, filepath.Dir(targetAbs)); len(nodes) > 0 {
+			leaf := nodes[len(nodes)-1]
+			targetScope = leaf.Scope
+			targetRepo = leaf.Root
+			targetRoot = leaf.Root
+			for i, n := range nodes {
+				rl := "ancestor"
+				if i == 0 && len(nodes) > 1 {
+					rl = "root"
+				}
+				if i == len(nodes)-1 {
+					rl = "target"
+				}
+				cc.TargetScopeLayers = append(cc.TargetScopeLayers, domain.ScopeLayer{Scope: n.Scope, Role: rl})
+				if n.Root != "" && repoByScope[n.Scope] == "" {
+					repoByScope[n.Scope] = n.Root
+				}
+				if !seenScope[n.Scope] {
+					seenScope[n.Scope] = true
+					cc.CanonicalScopes = append(cc.CanonicalScopes, n.Scope)
+				}
+			}
 		} else {
 			var refRoots []string
 			for _, wp := range peek.WorkspacePaths {
@@ -697,7 +754,7 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 	}
 	cc.TargetScope = targetScope
 
-	if phase == domain.HookPhaseSessionStart || phase == domain.HookPhaseTurn || phase == domain.HookPhasePreTool || phase == domain.HookPhasePreCommit {
+	if phase == domain.HookPhaseSessionStart || phase == domain.HookPhaseSubagentStart || phase == domain.HookPhaseTurn || phase == domain.HookPhasePreTool || phase == domain.HookPhasePreCommit {
 		for _, sc := range cc.CanonicalScopes {
 			root := repoByScope[sc]
 			if root == "" {
@@ -745,7 +802,7 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 
 	effSID := effectiveClientHookSessionID(peek.SessionID, primaryScope)
 	switch phase {
-	case domain.HookPhaseSessionStart:
+	case domain.HookPhaseSessionStart, domain.HookPhaseSubagentStart:
 		config.ClearClientTurnBaselines(dataDir, effSID)
 	case domain.HookPhaseTurn:
 		if peek.InvocationNum == 0 && !peek.ContinuationActive && strings.TrimSpace(peek.Prompt) != "" {
@@ -807,7 +864,7 @@ func buildClientHookContext(ctx context.Context, remote domain.RemoteTargetConfi
 			}
 			cc.TranscriptAssistantTail = config.ReadTranscriptAssistantTail(peek.TranscriptPath)
 		}
-	case domain.HookPhaseStop:
+	case domain.HookPhaseStop, domain.HookPhaseSubagentStop:
 		for _, wr := range config.ListClientWatchedRepos(dataDir, effSID) {
 			wSc, wRepo := wr[0], wr[1]
 			dirtyRels, err := git.DirtyPaths(ctx, wRepo)

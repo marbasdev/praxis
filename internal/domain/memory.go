@@ -35,6 +35,18 @@ func DefaultThresholds() Thresholds {
 	}
 }
 
+type ScopeLayer struct {
+	Scope   string `json:"scope"`
+	Role    string `json:"role,omitempty"`
+	RepoDir string `json:"repo_dir,omitempty"`
+}
+
+type NestedScopeInfo struct {
+	RelDir  string `json:"rel_dir"`
+	Scope   string `json:"scope"`
+	RepoDir string `json:"repo_dir,omitempty"`
+}
+
 type Fact struct {
 	ID          int64    `json:"id"`
 	Scope       string   `json:"scope"`
@@ -44,6 +56,7 @@ type Fact struct {
 	Category    string   `json:"category"`
 	SubCategory string   `json:"sub_category,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
+	Paths       []string `json:"paths,omitempty"`
 	Content     string   `json:"content"`
 	Pinned      bool     `json:"pinned,omitempty"`
 	Superseded  []string `json:"superseded,omitempty"`
@@ -139,6 +152,7 @@ type MemoryRecord struct {
 	Category          string   `json:"category"`
 	SubCategory       string   `json:"sub_category"`
 	Tags              []string `json:"tags"`
+	Paths             []string `json:"paths,omitempty"`
 	Content           string   `json:"content"`
 	Confidence        float64  `json:"confidence"`
 	Pinned            bool     `json:"pinned"`
@@ -277,11 +291,43 @@ func FactPriorityRank(f Fact) int {
 }
 
 func SortFactsByPrefixTier(facts []Fact) {
+	SortFactsByScopeChain(facts, nil)
+}
+
+func SortFactsByScopeChain(facts []Fact, orderedScopes []string) {
 	if len(facts) < 2 {
 		return
 	}
+	var chainOrder map[string]int
+	if len(orderedScopes) > 0 {
+		chainOrder = make(map[string]int, len(orderedScopes))
+		for idx, raw := range orderedScopes {
+			sc := NormalizeScope(raw)
+			if _, exists := chainOrder[sc]; !exists {
+				chainOrder[sc] = idx
+			}
+		}
+	}
 	sort.SliceStable(facts, func(i, j int) bool {
-		return FactPriorityRank(facts[i]) < FactPriorityRank(facts[j])
+		ri, rj := FactPriorityRank(facts[i]), FactPriorityRank(facts[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if len(chainOrder) > 0 {
+			si := NormalizeScope(facts[i].Scope)
+			sj := NormalizeScope(facts[j].Scope)
+			if si != sj {
+				oi, okI := chainOrder[si]
+				oj, okJ := chainOrder[sj]
+				if okI && okJ {
+					return oi < oj
+				}
+				if okI != okJ {
+					return okI
+				}
+			}
+		}
+		return false
 	})
 }
 
@@ -292,6 +338,7 @@ type MemoryBundleItem struct {
 	Category    string   `json:"category"`
 	SubCategory string   `json:"sub_category,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
+	Paths       []string `json:"paths,omitempty"`
 	Content     string   `json:"content"`
 	Confidence  float64  `json:"confidence,omitempty"`
 	Pinned      bool     `json:"pinned,omitempty"`

@@ -274,6 +274,72 @@ func TestMCPToolHandlersRoundtrip(t *testing.T) {
 		t.Fatalf("expected unknown manage action to fail")
 	}
 
+	lowDB := filepath.Join(t.TempDir(), "low.db")
+	lowMem, err := memory.Open(lowDB, &testkit.StubEval{
+		EvalName: "stub-low-eval",
+		Decision: domain.MutationDecision{
+			Category:    "architecture",
+			Tier:        "transient",
+			IsPermanent: 0.40,
+			Confidence:  0.65,
+			Action:      "INSERT",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lowMem.Close() })
+	lowProg := progress.New(lowMem)
+	lowGr := guardrail.New(lowMem, lowProg)
+	lowCommit := handleCommitTool(lowMem, lowProg, resolver)
+	lowManage := handleManageTool(lowMem, lowGr, lowProg, resolver)
+
+	skipRes, err := lowCommit(ctx, mcpReq(map[string]any{
+		"scope":          "project:client",
+		"candidate_fact": "Use graphics.gd engine reference frame conventions.",
+	}))
+	if err != nil || skipRes.IsError || !strings.Contains(mcpText(t, skipRes), "SKIPPED") || !strings.Contains(mcpText(t, skipRes), "min 0.75") {
+		t.Fatalf("expected detailed SKIPPED threshold reason, got err=%v out=%s", err, mcpText(t, skipRes))
+	}
+
+	appRes, err := lowCommit(ctx, mcpReq(map[string]any{
+		"scope":          "project:client",
+		"candidate_fact": "Use graphics.gd engine reference frame conventions.",
+		"paths":          []any{"src/**"},
+		"user_approved":  true,
+	}))
+	if err != nil || appRes.IsError || !strings.Contains(mcpText(t, appRes), "COMMITTED") || !strings.Contains(mcpText(t, appRes), "approved=user") {
+		t.Fatalf("expected user_approved=true commit to bypass low gatekeeper score, got err=%v out=%s", err, mcpText(t, appRes))
+	}
+
+	listRes, err := lowManage(ctx, mcpReq(map[string]any{"action": "list", "scope": "project:client"}))
+	if err != nil || listRes.IsError || !strings.Contains(mcpText(t, listRes), "graphics.gd") || !strings.Contains(mcpText(t, listRes), "(paths: src/**)") {
+		t.Fatalf("expected manage list to return rule with paths, got err=%v out=%s", err, mcpText(t, listRes))
+	}
+
+	lowPage, _ := lowMem.QueryRecordsPage(ctx, domain.RecordQuery{Scope: "project:client", State: "active", PageSize: 10})
+	if len(lowPage.Records) != 1 {
+		t.Fatalf("expected 1 record in project:client, got %d", len(lowPage.Records))
+	}
+	clientRuleID := lowPage.Records[0].ID
+
+	copyRes, err := lowManage(ctx, mcpReq(map[string]any{"action": "copy", "id": clientRuleID, "target_scope": "project:battle"}))
+	if err != nil || copyRes.IsError || !strings.Contains(mcpText(t, copyRes), "COPIED") {
+		t.Fatalf("expected manage copy success, got err=%v out=%s", err, mcpText(t, copyRes))
+	}
+	moveRes, err := lowManage(ctx, mcpReq(map[string]any{"action": "move", "id": clientRuleID, "target_scope": "project:client-v2"}))
+	if err != nil || moveRes.IsError || !strings.Contains(mcpText(t, moveRes), "MOVED") {
+		t.Fatalf("expected manage move success, got err=%v out=%s", err, mcpText(t, moveRes))
+	}
+	renRes, err := lowManage(ctx, mcpReq(map[string]any{"action": "rename_scope", "scope": "project:client-v2", "target_scope": "project:tcg-chess-client"}))
+	if err != nil || renRes.IsError || !strings.Contains(mcpText(t, renRes), "SCOPE_RENAMED") {
+		t.Fatalf("expected rename_scope success, got err=%v out=%s", err, mcpText(t, renRes))
+	}
+	oldAliasList, err := lowManage(ctx, mcpReq(map[string]any{"action": "list", "scope": "project:client-v2"}))
+	if err != nil || oldAliasList.IsError || !strings.Contains(mcpText(t, oldAliasList), "graphics.gd") {
+		t.Fatalf("expected old scope alias to still resolve renamed rules, got err=%v out=%s", err, mcpText(t, oldAliasList))
+	}
+
 	res, err = progressFn(ctx, mcpReq(map[string]any{
 		"action":       "record",
 		"scope":        scope,

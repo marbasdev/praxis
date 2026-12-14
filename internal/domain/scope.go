@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"os"
 	"os/user"
@@ -443,4 +444,204 @@ func FormatScopedRelPath(filePath, rootDir, fallbackCwd string, forceRepoPrefix 
 		}
 	}
 	return filepath.ToSlash(filePath)
+}
+
+func EffectiveHookSessionKey(sessionID, agentID, transcriptPath string) string {
+	sid := strings.TrimSpace(sessionID)
+	aid := strings.TrimSpace(agentID)
+	if aid == "" && strings.TrimSpace(transcriptPath) != "" {
+		base := filepath.Base(strings.TrimSpace(transcriptPath))
+		if strings.HasPrefix(base, "agent-") && strings.HasSuffix(base, ".jsonl") {
+			aid = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(base, "agent-"), ".jsonl"))
+		}
+	}
+	if aid == "" {
+		return sid
+	}
+	if sid == "" {
+		return "agent:" + aid
+	}
+	return sid + "#agent:" + aid
+}
+
+func sanitizeDeclaredProjectSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "project:")
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == ".." || s == "global" || s == "personal" || s == "me" || s == "private" || s == "common" || s == "shared" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		case r == ' ':
+			b.WriteByte('-')
+		default:
+			return ""
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" {
+		return ""
+	}
+	return "project:" + out
+}
+
+func ParseDeclaredProjectScope(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var cfg struct {
+			Scope   string `json:"scope"`
+			Project string `json:"project"`
+		}
+		if json.Unmarshal([]byte(trimmed), &cfg) != nil {
+			return ""
+		}
+		return sanitizeDeclaredProjectSlug(FirstNonEmpty(cfg.Scope, cfg.Project))
+	}
+	return sanitizeDeclaredProjectSlug(trimmed)
+}
+
+func NormalizePathGlobs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	addOne := func(item string) {
+		g := strings.TrimSpace(strings.ReplaceAll(item, "\\", "/"))
+		for strings.HasPrefix(g, "./") {
+			g = strings.TrimPrefix(g, "./")
+		}
+		g = strings.TrimLeft(g, "/")
+		if strings.HasSuffix(g, "/") {
+			g = strings.TrimRight(g, "/") + "/**"
+		}
+		if g == "" || g == "." {
+			return
+		}
+		for _, seg := range strings.Split(g, "/") {
+			if seg == ".." || seg == "" {
+				return
+			}
+		}
+		if !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	for _, entry := range raw {
+		for _, part := range strings.FieldsFunc(entry, func(r rune) bool { return r == '\n' || r == '\r' || r == ',' }) {
+			addOne(part)
+		}
+	}
+	return out
+}
+
+func EncodePathGlobs(raw []string) string {
+	norm := NormalizePathGlobs(raw)
+	if len(norm) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func DecodePathGlobs(encoded string) []string {
+	s := strings.TrimSpace(encoded)
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(s, "[") {
+		var arr []string
+		if json.Unmarshal([]byte(s), &arr) == nil {
+			return NormalizePathGlobs(arr)
+		}
+	}
+	return NormalizePathGlobs([]string{s})
+}
+
+func RelPathWithinRoot(rootDir, targetPath string) string {
+	if !IsValidProjectDir(rootDir) || strings.TrimSpace(targetPath) == "" {
+		return ""
+	}
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootDir))
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetPath))
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || isOutsideRel(rel) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func MatchPathGlobs(globs []string, activeRelPaths []string) bool {
+	normGlobs := NormalizePathGlobs(globs)
+	if len(normGlobs) == 0 {
+		return true
+	}
+	var cleanPaths []string
+	for _, raw := range activeRelPaths {
+		p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		for strings.HasPrefix(p, "./") {
+			p = strings.TrimPrefix(p, "./")
+		}
+		p = strings.Trim(p, "/")
+		if p == "" || p == "." || strings.HasPrefix(p, "../") || p == ".." {
+			continue
+		}
+		cleanPaths = append(cleanPaths, p)
+	}
+	if len(cleanPaths) == 0 {
+		return false
+	}
+	for _, g := range normGlobs {
+		hasWild := strings.ContainsAny(g, "*?[")
+		patSegs := strings.Split(g, "/")
+		for _, p := range cleanPaths {
+			if !hasWild && (p == g || strings.HasPrefix(p, g+"/")) {
+				return true
+			}
+			if matchGlobSegments(patSegs, strings.Split(p, "/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchGlobSegments(pat, segs []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(segs); i++ {
+				if matchGlobSegments(pat[1:], segs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(segs) == 0 {
+			return false
+		}
+		ok, err := path.Match(pat[0], segs[0])
+		if err != nil || !ok {
+			return false
+		}
+		pat = pat[1:]
+		segs = segs[1:]
+	}
+	return len(segs) == 0
 }

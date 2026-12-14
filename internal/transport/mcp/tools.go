@@ -167,6 +167,8 @@ func RegisterTools(srv *server.MCPServer, deps Deps, resolver *ScopeResolver) {
 		mcp.WithString("synced_commit", mcp.Description("Git commit SHA to record as synced.")),
 		mcp.WithString("category", mcp.Description("Category or 'category/sub_category'; auto-classified if omitted.")),
 		mcp.WithString("sub_category", mcp.Description("Optional sub-category slug.")),
+		mcp.WithArray("paths", mcp.WithStringItems(), mcp.Description("Optional repo-relative glob patterns (e.g. ['client/**']) restricting when this rule loads/enforces.")),
+		mcp.WithBoolean("user_approved", mcp.Description("Set true ONLY when the user explicitly requested or approved saving this rule in chat; bypasses Gatekeeper permanence/confidence score cutoffs while keeping security and conflict checks.")),
 		mcp.WithString("scope", mcp.Description(scopeDesc)),
 		mcp.WithString("account", mcp.Description(accountDesc)),
 		mcp.WithString("repo_path", mcp.Description("Git repository path for commit normalization.")),
@@ -180,15 +182,20 @@ func RegisterTools(srv *server.MCPServer, deps Deps, resolver *ScopeResolver) {
 	), handleVerifyTool(deps.Guardrail, deps.Progress, resolver))
 
 	srv.AddTool(mcp.NewTool("manage_memory",
-		mcp.WithDescription("Manage memories: 'forget', 'undo', 'consolidate' (<= 180 chars), 'update', 'purge', 'skip_onboarding', 'reset_onboarding'."),
-		mcp.WithString("action", mcp.Required(), mcp.Description("'forget', 'undo', 'consolidate', 'update', 'purge', 'skip_onboarding', or 'reset_onboarding'.")),
+		mcp.WithDescription("Manage memories and scopes: 'list', 'forget', 'undo', 'consolidate' (<= 180 chars), 'update' (also moves scope when scope is set), 'move', 'copy', 'rename_scope', 'alias_scope', 'purge', 'skip_onboarding', or 'reset_onboarding'."),
+		mcp.WithString("action", mcp.Required(), mcp.Description("'list', 'forget', 'undo', 'consolidate', 'update', 'move', 'copy', 'rename_scope', 'alias_scope', 'purge', 'skip_onboarding', or 'reset_onboarding'.")),
 		mcp.WithNumber("id", mcp.Description("Target memory ID.")),
-		mcp.WithArray("ids", mcp.WithNumberItems(), mcp.Description("Target IDs (batch forget or 2+ consolidate).")),
+		mcp.WithArray("ids", mcp.WithNumberItems(), mcp.Description("Target IDs (batch forget, move, copy, or 2+ consolidate).")),
 		mcp.WithString("content", mcp.Description("Updated or merged text (<= 180 chars for consolidate).")),
-		mcp.WithString("category", mcp.Description("Category or 'category/sub_category'.")),
+		mcp.WithString("category", mcp.Description("Category or 'category/sub_category' (filter on 'list').")),
 		mcp.WithString("sub_category", mcp.Description("Optional sub-category.")),
+		mcp.WithArray("paths", mcp.WithStringItems(), mcp.Description("Optional repo-relative glob patterns on 'update' (pass [] to clear).")),
 		mcp.WithBoolean("pinned", mcp.Description("Pin as Core Rule (always included in context).")),
+		mcp.WithBoolean("pinned_only", mcp.Description("Filter 'list' to pinned Core Rules only.")),
+		mcp.WithBoolean("include_chain", mcp.Description("Include enclosing Git ancestor scopes and global on 'list'.")),
 		mcp.WithString("scope", mcp.Description(scopeDesc)),
+		mcp.WithString("target_scope", mcp.Description("Destination scope for 'move', 'copy', 'rename_scope', or 'alias_scope'.")),
+		mcp.WithString("repo_path", mcp.Description("Optional repository path for scope chain resolution on 'list'.")),
 		mcp.WithString("account", mcp.Description(accountDesc)),
 	), handleManageTool(deps.Memory, deps.Guardrail, deps.Progress, resolver))
 
@@ -219,36 +226,79 @@ func handleQueryTool(mem *memory.Service, prog *progress.Service, rp *rulepack.S
 			sid = explicitSID
 		}
 		refresh := mcp.ParseBoolean(req, "refresh", false)
-		rpNotice := ""
-		if rp != nil && strings.HasPrefix(sc, "project:") {
-			rpNotice, _ = rp.SyncTurnNotice(ctx, sc, repoDir)
+		layers, _, leafRepo, activeRel, hasSubPath := resolver.ResolveChain(ctx, mcp.ParseString(req, "scope", ""), trimmedArg(req, "repo_path"))
+		if len(layers) == 0 {
+			layers = mem.ExpandProjectScopeChain(ctx, sc, repoDir)
 		}
-		hookNotice := ""
-		if gr != nil && strings.HasPrefix(sc, "project:") {
-			hookNotice = gr.EnsureRepoPreCommitHook(ctx, sid, sc, repoDir, true)
+		if repoDir == "" && leafRepo != "" {
+			repoDir = leafRepo
 		}
-		syncHint := ""
+
+		var notices []string
+		hasProject := strings.HasPrefix(sc, "project:")
+		for _, l := range layers {
+			lScope := domain.NormalizeScope(l.Scope)
+			if strings.HasPrefix(lScope, "project:") {
+				hasProject = true
+				if l.RepoDir != "" && mem != nil && !domain.IsServerMode(ctx) {
+					mem.RememberRepoPath(ctx, lScope, l.RepoDir)
+				}
+				if rp != nil {
+					if rpn, _ := rp.SyncTurnNotice(ctx, lScope, l.RepoDir); strings.TrimSpace(rpn) != "" {
+						notices = append(notices, strings.TrimSpace(rpn))
+					}
+				}
+				if gr != nil {
+					if hn := gr.EnsureRepoPreCommitHook(ctx, sid, lScope, l.RepoDir, true); hn != "" {
+						notices = append(notices, hn)
+					}
+				}
+			}
+		}
 		if os.Getenv("PRAXIS_GIT_SYNC") == "1" || os.Getenv("PRAXIS_AUTO_GIT_SYNC") == "1" {
-			syncHint = mem.InspectRepoSync(ctx, sid, sc, repoDir, refresh)
+			if syncHint := mem.InspectRepoSync(ctx, sid, sc, repoDir, refresh); syncHint != "" {
+				notices = append(notices, syncHint)
+			}
 		}
-		out, err := mem.QuerySessionMemory(ctx,
+		out, err := mem.QuerySessionMemoryChain(ctx,
 			sid,
 			mcp.ParseString(req, "current_task", ""),
 			mcp.ParseString(req, "category", ""),
-			sc,
+			memory.ChainLoadOptions{
+				Layers:         layers,
+				IncludeGlobal:  hasProject,
+				FilterPaths:    hasSubPath || len(layers) > 1,
+				ActiveRelPaths: activeRel,
+			},
 			refresh,
 		)
 		if err != nil {
 			return mcpResult("", err)
 		}
-		if notice := strings.TrimSpace(rpNotice); notice != "" {
-			out += "\n" + notice
+		projCount := 0
+		var chainParts []string
+		if hasProject {
+			chainParts = append(chainParts, "global")
 		}
-		if syncHint != "" {
-			out += "\n" + syncHint
+		for _, l := range layers {
+			lsc := domain.NormalizeScope(l.Scope)
+			if strings.HasPrefix(lsc, "project:") {
+				projCount++
+			}
+			if lsc == "global" && hasProject {
+				continue
+			}
+			if l.Role != "" && strings.HasPrefix(lsc, "project:") {
+				chainParts = append(chainParts, fmt.Sprintf("%s(%s)", lsc, l.Role))
+			} else {
+				chainParts = append(chainParts, lsc)
+			}
 		}
-		if hookNotice != "" {
-			out += "\n" + hookNotice
+		if projCount > 1 {
+			out = fmt.Sprintf("[Scope chain: %s · inner scope overrides outer]\n%s", strings.Join(chainParts, " + "), out)
+		}
+		for _, n := range notices {
+			out += "\n" + n
 		}
 		return mcpResult(out, nil)
 	}
@@ -263,13 +313,20 @@ func handleCommitTool(mem *memory.Service, prog *progress.Service, resolver *Sco
 		}
 		facts = append(facts, req.GetStringSlice("candidate_facts", nil)...)
 
-		cat := combineCategory(mcp.ParseString(req, "category", ""), mcp.ParseString(req, "sub_category", ""))
+		rawCat := mcp.ParseString(req, "category", "")
+		rawSub := mcp.ParseString(req, "sub_category", "")
+		cat := combineCategory(rawCat, rawSub)
 		out, err := mem.CommitBatch(ctx,
 			facts,
 			cat,
 			sc,
 			repoDir,
 			mcp.ParseString(req, "synced_commit", ""),
+			memory.CommitOptions{
+				SubCategory:  rawSub,
+				Paths:        req.GetStringSlice("paths", nil),
+				UserApproved: mcp.ParseBoolean(req, "user_approved", false),
+			},
 		)
 		return mcpResult(out, err)
 	}
@@ -290,6 +347,22 @@ func handleManageTool(mem *memory.Service, gr *guardrail.Service, prog *progress
 		singleID, ids := parseIDs(req)
 
 		switch action {
+		case "list":
+			includeChain := mcp.ParseBoolean(req, "include_chain", false)
+			var layers []domain.ScopeLayer
+			if includeChain {
+				resolvedLayers, _, _, _, _ := resolver.ResolveChain(ctx, mcp.ParseString(req, "scope", ""), trimmedArg(req, "repo_path"))
+				if len(resolvedLayers) > 0 {
+					layers = resolvedLayers
+				} else {
+					layers = mem.ExpandProjectScopeChain(ctx, sc, trimmedArg(req, "repo_path"))
+				}
+			} else {
+				layers = []domain.ScopeLayer{{Scope: sc}}
+			}
+			cat := combineCategory(mcp.ParseString(req, "category", ""), mcp.ParseString(req, "sub_category", ""))
+			out, err := mem.ListMemoriesFormatted(ctx, layers, cat, mcp.ParseBoolean(req, "pinned_only", false), includeChain && strings.HasPrefix(sc, "project:"))
+			return mcpResult(out, err)
 		case "forget":
 			if len(ids) == 0 {
 				return mcp.NewToolResultError("provide id or ids to forget"), nil
@@ -314,6 +387,34 @@ func handleManageTool(mem *memory.Service, gr *guardrail.Service, prog *progress
 			return mcpResult(fmt.Sprintf("CONSOLIDATED (new_id=%d superseded %v, scope=%s)", newID, ids, sc), err)
 		case "update", "set_pin":
 			return handleManageUpdate(ctx, mem, req, singleID, action)
+		case "move":
+			dst := domain.FirstNonEmpty(trimmedArg(req, "target_scope"), trimmedArg(req, "scope"))
+			if dst == "" {
+				return mcp.NewToolResultError("provide target_scope (or scope) to move memories"), nil
+			}
+			n, err := mem.MoveMemories(ctx, ids, dst)
+			return mcpResult(fmt.Sprintf("MOVED (count=%d, ids=%v, target_scope=%s)", n, ids, domain.NormalizeScope(dst)), err)
+		case "copy":
+			dst := domain.FirstNonEmpty(trimmedArg(req, "target_scope"), trimmedArg(req, "scope"))
+			if dst == "" {
+				return mcp.NewToolResultError("provide target_scope (or scope) to copy memories"), nil
+			}
+			newIDs, err := mem.CopyMemories(ctx, ids, dst)
+			return mcpResult(fmt.Sprintf("COPIED (count=%d, source_ids=%v, new_ids=%v, target_scope=%s)", len(newIDs), ids, newIDs, domain.NormalizeScope(dst)), err)
+		case "rename_scope":
+			dst := trimmedArg(req, "target_scope")
+			if dst == "" {
+				return mcp.NewToolResultError("provide target_scope to rename scope into"), nil
+			}
+			n, err := mem.RenameScope(ctx, sc, dst)
+			return mcpResult(fmt.Sprintf("SCOPE_RENAMED (from=%s, to=%s, migrated_memories=%d, alias_linked=true)", sc, domain.NormalizeScope(dst), n), err)
+		case "alias_scope":
+			dst := trimmedArg(req, "target_scope")
+			if dst == "" {
+				return mcp.NewToolResultError("provide target_scope as canonical destination for alias_scope"), nil
+			}
+			err := mem.AliasScope(ctx, sc, dst)
+			return mcpResult(fmt.Sprintf("SCOPE_ALIASED (alias=%s -> canonical=%s)", sc, domain.NormalizeScope(dst)), err)
 		case "purge":
 			n, err := mem.PurgeTombstones(ctx, sc)
 			return mcpResult(fmt.Sprintf("PURGED (deleted_tombstones=%d, scope=%s)", n, sc), err)
@@ -322,7 +423,7 @@ func handleManageTool(mem *memory.Service, gr *guardrail.Service, prog *progress
 		case "reset_onboarding":
 			return mcpResult(fmt.Sprintf("ONBOARDING_RESET (scope=%s, status=pending)", sc), gr.ResetOnboarding(ctx, sc))
 		default:
-			return mcp.NewToolResultError("unknown action: expected forget, undo, consolidate, update, purge, skip_onboarding, or reset_onboarding"), nil
+			return mcp.NewToolResultError("unknown action: expected list, forget, undo, consolidate, update, move, copy, rename_scope, alias_scope, purge, skip_onboarding, or reset_onboarding"), nil
 		}
 	}
 }
@@ -341,6 +442,14 @@ func handleManageUpdate(ctx context.Context, mem *memory.Service, req mcp.CallTo
 		v := mcp.ParseBoolean(req, "pinned", false)
 		pinnedPtr = &v
 	}
+	var pathsOpt [][]string
+	if _, hasPaths := req.GetArguments()["paths"]; hasPaths {
+		p := req.GetStringSlice("paths", nil)
+		if p == nil {
+			p = []string{}
+		}
+		pathsOpt = append(pathsOpt, p)
+	}
 	err := mem.UpdateMemoryFull(ctx,
 		singleID,
 		trimmedArg(req, "scope"),
@@ -348,6 +457,7 @@ func handleManageUpdate(ctx context.Context, mem *memory.Service, req mcp.CallTo
 		subPtr,
 		mcp.ParseString(req, "content", ""),
 		pinnedPtr,
+		pathsOpt...,
 	)
 	if err != nil {
 		return mcpResult("", err)

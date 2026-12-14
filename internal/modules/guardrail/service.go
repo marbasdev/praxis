@@ -109,27 +109,79 @@ func filterAndSortViolations(violations []domain.PlanViolation, minProb float64)
 	return filtered
 }
 
-func (s *Service) loadEnforceableFacts(ctx context.Context, scA, scB string) ([]domain.Fact, error) {
-	var extraScopes []string
-	if strings.HasPrefix(scA, "project:") && s.mem.IncludePersonalInProject(ctx) {
-		extraScopes = append(extraScopes, "personal")
+func (s *Service) loadEnforceableFactsForEvent(ctx context.Context, ev NormalizedHookEvent, rawScope string) ([]domain.Fact, error) {
+	scA := domain.NormalizeScope(rawScope)
+	var layers []domain.ScopeLayer
+	var activeRelPaths map[string][]string
+	filterPaths := false
+
+	if ev.ClientCtx != nil && len(ev.ClientCtx.TargetScopeLayers) > 0 {
+		layers = ev.ClientCtx.TargetScopeLayers
+		activeRelPaths = ev.ClientCtx.ActiveRelPaths
+		filterPaths = len(activeRelPaths) > 0
+	} else {
+		layers = s.mem.ExpandProjectScopeChain(ctx, scA, "")
+		if len(ev.TargetPaths) > 0 || strings.TrimSpace(ev.Cwd) != "" {
+			activeRelPaths = computeActiveRelPaths(layers, ev.Cwd, ev.TargetPaths, "")
+			filterPaths = true
+		}
 	}
-	loaded, err := s.mem.LoadActiveFacts(ctx, scA, scB, "", extraScopes...)
+
+	hasProject := strings.HasPrefix(scA, "project:")
+	for _, l := range layers {
+		if strings.HasPrefix(domain.NormalizeScope(l.Scope), "project:") {
+			hasProject = true
+			break
+		}
+	}
+	loaded, orderedScopes, err := s.mem.LoadActiveFactsForChain(ctx, memory.ChainLoadOptions{
+		Layers:          layers,
+		IncludeGlobal:   hasProject,
+		IncludePersonal: hasProject && s.mem.IncludePersonalInProject(ctx),
+		FilterPaths:     filterPaths,
+		ActiveRelPaths:  activeRelPaths,
+	})
 	if err != nil {
 		return nil, err
 	}
 	if s.rp != nil {
-		extra, rerr := s.rp.LoadExtraFacts(ctx, scA, scB, "")
+		seenTeam := make(map[string]bool)
+		for _, f := range loaded {
+			if f.IsTeam() {
+				seenTeam[f.Scope+"|"+f.RuleKey] = true
+			}
+		}
+		expandedScopes, _ := s.mem.ExpandScopesWithAliases(ctx, orderedScopes)
+		var extra []domain.Fact
+		var rerr error
+		if mp, ok := s.rp.(interface {
+			LoadExtraFactsForScopes(context.Context, []string, string) ([]domain.Fact, error)
+		}); ok {
+			extra, rerr = mp.LoadExtraFactsForScopes(ctx, expandedScopes, "")
+		} else if len(expandedScopes) > 0 {
+			sc2 := expandedScopes[0]
+			if len(expandedScopes) > 1 {
+				sc2 = expandedScopes[len(expandedScopes)-1]
+			}
+			extra, rerr = s.rp.LoadExtraFacts(ctx, expandedScopes[0], sc2, "")
+		}
 		if rerr != nil {
 			return nil, rerr
 		}
-		if len(extra) > 0 {
-			loaded = append(extra, loaded...)
+		var missingTeam []domain.Fact
+		for _, f := range extra {
+			key := f.Scope + "|" + f.RuleKey
+			if !seenTeam[key] {
+				seenTeam[key] = true
+				missingTeam = append(missingTeam, f)
+			}
+		}
+		if len(missingTeam) > 0 {
+			loaded = append(missingTeam, loaded...)
+			domain.SortFactsByScopeChain(loaded, expandedScopes)
 		}
 	}
-	rules := filterEnforceableRules(loaded)
-	domain.SortFactsByPrefixTier(rules)
-	return rules, nil
+	return filterEnforceableRules(loaded), nil
 }
 
 func hasPrivateViolation(ctx context.Context, violations []domain.PlanViolation) bool {
@@ -149,7 +201,7 @@ func formatViolationRef(f domain.Fact) string {
 }
 
 func (s *Service) EvaluatePlanViolations(ctx context.Context, proposedPlan, rawScope string, minProb float64) (string, int, []domain.PlanViolation, error) {
-	scA, _ := memory.ScopesFor(rawScope, true)
+	scA := domain.NormalizeScope(rawScope)
 	res := s.evaluateGuardrailPlanChunks(ctx, func(budget int) []diffPlanChunk {
 		return packPlainTextChunks(proposedPlan, budget)
 	}, NormalizedHookEvent{}, rawScope, minProb, false)

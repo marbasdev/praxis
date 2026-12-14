@@ -210,6 +210,15 @@ func (r *ScopeResolver) Resolve(ctx context.Context, explicitScope, explicitRepo
 	}
 
 	if roots := r.sessionRoots(ctx); len(roots) > 0 {
+		if !serverMode && wd != "" {
+			for _, rt := range roots {
+				if rt.repoDir != "" && domain.RelPathWithinRoot(rt.repoDir, wd) != "" {
+					if sc, wdRoot := git.CanonicalScope(ctx, wd); sc != "" && wdRoot != "" && wdRoot != rt.repoDir {
+						return sc, wdRoot
+					}
+				}
+			}
+		}
 		return roots[0].scope, roots[0].repoDir
 	}
 	if wd != "" {
@@ -248,4 +257,66 @@ func (r *ScopeResolver) Resolve(ctx context.Context, explicitScope, explicitRepo
 		return "personal", ""
 	}
 	return domain.DefaultScope(), ""
+}
+
+func (r *ScopeResolver) ResolveChain(ctx context.Context, explicitScope, explicitRepo string) ([]domain.ScopeLayer, string, string, map[string][]string, bool) {
+	sc, repoDir := r.Resolve(ctx, explicitScope, explicitRepo)
+	serverMode := domain.IsServerMode(ctx)
+	if serverMode || !strings.HasPrefix(sc, "project:") {
+		return []domain.ScopeLayer{{Scope: sc, Role: "target", RepoDir: repoDir}}, sc, repoDir, nil, false
+	}
+
+	wd := effectiveWorkDir(ctx)
+	targetPath := strings.TrimSpace(explicitRepo)
+	if targetPath == "" {
+		targetPath = domain.FirstNonEmpty(wd, repoDir)
+	}
+	if strings.TrimSpace(explicitScope) != "" && strings.TrimSpace(explicitRepo) == "" {
+		return nil, sc, repoDir, nil, false
+	}
+
+	nodes := git.CanonicalScopeChain(ctx, targetPath)
+	if len(nodes) == 0 && repoDir != "" {
+		nodes = git.CanonicalScopeChain(ctx, repoDir)
+	}
+	if len(nodes) == 0 {
+		return []domain.ScopeLayer{{Scope: sc, Role: "target", RepoDir: repoDir}}, sc, repoDir, nil, false
+	}
+
+	layers := make([]domain.ScopeLayer, 0, len(nodes))
+	activeRel := make(map[string][]string)
+	hasSubPath := false
+	for i, n := range nodes {
+		rl := "ancestor"
+		if i == 0 && len(nodes) > 1 {
+			rl = "root"
+		}
+		if i == len(nodes)-1 {
+			rl = "cwd"
+			if strings.TrimSpace(explicitRepo) != "" {
+				rl = "target"
+			}
+		}
+		layers = append(layers, domain.ScopeLayer{Scope: n.Scope, Role: rl, RepoDir: n.Root})
+		for _, cand := range []string{explicitRepo, wd, nodes[len(nodes)-1].Root} {
+			if strings.TrimSpace(cand) == "" {
+				continue
+			}
+			if rel := domain.RelPathWithinRoot(n.Root, cand); rel != "" {
+				dup := false
+				for _, prev := range activeRel[n.Scope] {
+					if prev == rel {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					activeRel[n.Scope] = append(activeRel[n.Scope], rel)
+					hasSubPath = true
+				}
+			}
+		}
+	}
+	leaf := layers[len(layers)-1]
+	return layers, leaf.Scope, leaf.RepoDir, activeRel, hasSubPath
 }

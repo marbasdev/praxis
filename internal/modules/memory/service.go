@@ -340,14 +340,6 @@ func (s *Service) ResolveEffectiveSessionID(ctx context.Context, rawScope, expli
 	return domain.ScopedSessionID(ctx, ctxSID)
 }
 
-func ScopesFor(primary string, includeGlobal bool) (string, string) {
-	sc := domain.NormalizeScope(primary)
-	if includeGlobal && strings.HasPrefix(sc, "project:") {
-		return sc, "global"
-	}
-	return sc, sc
-}
-
 func parseTagStr(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -355,81 +347,232 @@ func parseTagStr(raw string) []string {
 	return strings.Fields(raw)
 }
 
-const factSelectColumns = `id, scope, COALESCE(account, ''), category, COALESCE(sub_category, ''), tags, content, pinned`
+const factSelectColumns = `id, scope, COALESCE(account, ''), category, COALESCE(sub_category, ''), tags, COALESCE(paths, ''), content, pinned`
 
 func (s *Service) LoadActiveFacts(ctx context.Context, scopeA, scopeB, category string, extraScopes ...string) ([]domain.Fact, error) {
-	scopeC := scopeA
-	if len(extraScopes) > 0 && strings.TrimSpace(extraScopes[0]) != "" {
-		scopeC = domain.NormalizeScope(extraScopes[0])
+	var layers []domain.ScopeLayer
+	seen := make(map[string]bool, 3+len(extraScopes))
+	includeGlobal := false
+	includePersonal := false
+	addRaw := func(raw string) {
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		sc := domain.NormalizeScope(raw)
+		if sc == "global" {
+			includeGlobal = true
+		}
+		if sc == "personal" {
+			includePersonal = true
+		}
+		if !seen[sc] {
+			seen[sc] = true
+			layers = append(layers, domain.ScopeLayer{Scope: sc})
+		}
+	}
+	addRaw(scopeA)
+	addRaw(scopeB)
+	for _, ex := range extraScopes {
+		addRaw(ex)
+	}
+	facts, _, err := s.loadFactsFromDBForChain(ctx, ChainLoadOptions{
+		Layers:          layers,
+		Category:        category,
+		IncludeGlobal:   includeGlobal,
+		IncludePersonal: includePersonal,
+		FilterPaths:     false,
+	})
+	return facts, err
+}
+
+func (s *Service) LoadActiveFactsForChain(ctx context.Context, opts ChainLoadOptions) ([]domain.Fact, []string, error) {
+	facts, baseScopes, expandedScopes, aliasToBase, err := s.loadRawChainFacts(ctx, opts, true)
+	if err != nil {
+		return nil, baseScopes, err
+	}
+	facts = filterFactsByPaths(facts, opts, aliasToBase)
+	domain.SortFactsByScopeChain(facts, expandedScopes)
+	return facts, baseScopes, nil
+}
+
+func (s *Service) loadFactsFromDBForChain(ctx context.Context, opts ChainLoadOptions) ([]domain.Fact, []string, error) {
+	facts, baseScopes, expandedScopes, aliasToBase, err := s.loadRawChainFacts(ctx, opts, false)
+	if err != nil {
+		return nil, baseScopes, err
+	}
+	facts = filterFactsByPaths(facts, opts, aliasToBase)
+	domain.SortFactsByScopeChain(facts, expandedScopes)
+	return facts, baseScopes, nil
+}
+
+func resolveOrderedBaseScopes(opts ChainLoadOptions) []string {
+	var projectScopes []string
+	var otherScopes []string
+	hasGlobal := false
+	hasPersonal := false
+	seen := make(map[string]bool, len(opts.Layers)+2)
+
+	for _, l := range opts.Layers {
+		if strings.TrimSpace(l.Scope) == "" {
+			continue
+		}
+		sc := domain.NormalizeScope(l.Scope)
+		if seen[sc] {
+			continue
+		}
+		seen[sc] = true
+		switch {
+		case sc == "global":
+			hasGlobal = true
+		case sc == "personal":
+			hasPersonal = true
+		case strings.HasPrefix(sc, "project:"):
+			projectScopes = append(projectScopes, sc)
+		default:
+			otherScopes = append(otherScopes, sc)
+		}
+	}
+	if len(projectScopes) == 0 && !hasGlobal && !hasPersonal && len(otherScopes) == 0 {
+		def := domain.DefaultScope()
+		if strings.HasPrefix(def, "project:") {
+			projectScopes = append(projectScopes, def)
+		} else if def == "global" {
+			hasGlobal = true
+		} else {
+			hasPersonal = true
+		}
+	}
+
+	var ordered []string
+	if hasGlobal || (opts.IncludeGlobal && len(projectScopes) > 0) {
+		ordered = append(ordered, "global")
+	}
+	ordered = append(ordered, projectScopes...)
+	ordered = append(ordered, otherScopes...)
+	if hasPersonal || (opts.IncludePersonal && len(projectScopes) > 0) {
+		ordered = append(ordered, "personal")
+	}
+	return ordered
+}
+
+func (s *Service) loadRawChainFacts(ctx context.Context, opts ChainLoadOptions, includeExtra bool) ([]domain.Fact, []string, []string, map[string]string, error) {
+	baseScopes := resolveOrderedBaseScopes(opts)
+	expandedScopes, aliasToBase := s.ExpandScopesWithAliases(ctx, baseScopes)
+	if len(expandedScopes) == 0 {
+		return nil, baseScopes, nil, aliasToBase, nil
+	}
+	primaryForCat := baseScopes[len(baseScopes)-1]
+	for i := len(baseScopes) - 1; i >= 0; i-- {
+		if strings.HasPrefix(baseScopes[i], "project:") {
+			primaryForCat = baseScopes[i]
+			break
+		}
 	}
 	cat, subCat := "", ""
-	if rawCat := strings.TrimSpace(category); rawCat != "" {
+	if rawCat := strings.TrimSpace(opts.Category); rawCat != "" {
 		if strings.Contains(rawCat, "/") {
-			cat, subCat = domain.SplitCategoryAndSub(scopeA, rawCat, "")
+			cat, subCat = domain.SplitCategoryAndSub(primaryForCat, rawCat, "")
 		} else {
-			cat = domain.NormalizeCategoryForScope(scopeA, rawCat)
+			cat = domain.NormalizeCategoryForScope(primaryForCat, rawCat)
 		}
 	}
 	privSQL, privArgs := s.privateScopeSQL(ctx, "", false)
-	args := make([]any, 0, 8+len(privArgs))
-	args = append(args, scopeA, scopeB, scopeC)
+	placeholders := make([]string, len(expandedScopes))
+	args := make([]any, 0, len(expandedScopes)+len(privArgs)+5)
+	for i, sc := range expandedScopes {
+		placeholders[i] = "?"
+		args = append(args, sc)
+	}
 	args = append(args, privArgs...)
 	args = append(args, cat, cat, cat, subCat, subCat)
+
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+factSelectColumns+`
 		 FROM memories
-		 WHERE active = 1 AND scope IN (?, ?, ?)
+		 WHERE active = 1 AND scope IN (`+strings.Join(placeholders, ", ")+`)
 		   AND `+privSQL+`
 		   AND (? = '' OR category = ? OR sub_category = ?)
 		   AND (? = '' OR sub_category = ?)
 		 ORDER BY id ASC`, args...)
 	if err != nil {
-		return nil, err
+		return nil, baseScopes, expandedScopes, aliasToBase, err
 	}
 	defer rows.Close()
 	facts, err := scanFactRows(rows)
 	if err != nil {
-		return nil, err
+		return nil, baseScopes, expandedScopes, aliasToBase, err
 	}
-	domain.SortFactsByPrefixTier(facts)
-	return facts, nil
+
+	if includeExtra {
+		s.mu.Lock()
+		providers := append([]ExtraFactsProvider(nil), s.extraProviders...)
+		s.mu.Unlock()
+		for _, p := range providers {
+			var extra []domain.Fact
+			if mp, ok := p.(multiScopeExtraFactsProvider); ok {
+				extra, err = mp.LoadExtraFactsForScopes(ctx, expandedScopes, opts.Category)
+			} else {
+				scA := expandedScopes[0]
+				scB := scA
+				if len(expandedScopes) > 1 {
+					scB = expandedScopes[len(expandedScopes)-1]
+				}
+				extra, err = p.LoadExtraFacts(ctx, scA, scB, opts.Category)
+			}
+			if err != nil {
+				return nil, baseScopes, expandedScopes, aliasToBase, err
+			}
+			if len(extra) > 0 {
+				facts = append(extra, facts...)
+			}
+		}
+	}
+	return facts, baseScopes, expandedScopes, aliasToBase, nil
+}
+
+func filterFactsByPaths(facts []domain.Fact, opts ChainLoadOptions, aliasToBase map[string]string) []domain.Fact {
+	if !opts.FilterPaths || len(facts) == 0 {
+		return facts
+	}
+	filtered := make([]domain.Fact, 0, len(facts))
+	for _, f := range facts {
+		if len(f.Paths) == 0 {
+			filtered = append(filtered, f)
+			continue
+		}
+		sc := domain.NormalizeScope(f.Scope)
+		base := aliasToBase[sc]
+		var rels []string
+		if len(opts.ActiveRelPaths) > 0 {
+			if base != "" {
+				rels = append(rels, opts.ActiveRelPaths[base]...)
+			}
+			if base != sc {
+				rels = append(rels, opts.ActiveRelPaths[sc]...)
+			}
+		}
+		if domain.MatchPathGlobs(f.Paths, rels) {
+			filtered = append(filtered, f)
+		}
+	}
+	return filtered
 }
 
 func scanFactRows(rows *sql.Rows) ([]domain.Fact, error) {
 	var facts []domain.Fact
 	for rows.Next() {
 		var f domain.Fact
-		var tagStr string
+		var tagStr, pathsStr string
 		var pin int
-		if err := rows.Scan(&f.ID, &f.Scope, &f.Account, &f.Category, &f.SubCategory, &tagStr, &f.Content, &pin); err != nil {
+		if err := rows.Scan(&f.ID, &f.Scope, &f.Account, &f.Category, &f.SubCategory, &tagStr, &pathsStr, &f.Content, &pin); err != nil {
 			return nil, err
 		}
 		f.Pinned = pin == 1
 		f.Tags = parseTagStr(tagStr)
+		f.Paths = domain.DecodePathGlobs(pathsStr)
 		facts = append(facts, f)
 	}
 	return facts, rows.Err()
-}
-
-func (s *Service) loadQueryFacts(ctx context.Context, scopeA, scopeB, category string, extraScopes ...string) ([]domain.Fact, error) {
-	facts, err := s.LoadActiveFacts(ctx, scopeA, scopeB, category, extraScopes...)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	providers := append([]ExtraFactsProvider(nil), s.extraProviders...)
-	s.mu.Unlock()
-	for _, p := range providers {
-		extra, err := p.LoadExtraFacts(ctx, scopeA, scopeB, category)
-		if err != nil {
-			return nil, err
-		}
-		if len(extra) > 0 {
-			facts = append(extra, facts...)
-		}
-	}
-	domain.SortFactsByPrefixTier(facts)
-	return facts, nil
 }
 
 func formatFactLine(f domain.Fact, suffix string, compact bool) string {
@@ -444,18 +587,22 @@ func formatFactLine(f domain.Fact, suffix string, compact bool) string {
 	if f.SubCategory != "" {
 		catLabel = f.Category + "/" + f.SubCategory
 	}
+	pathPart := ""
+	if len(f.Paths) > 0 {
+		pathPart = fmt.Sprintf(" (paths: %s)", strings.Join(f.Paths, ", "))
+	}
 	var line string
 	if f.IsTeam() {
 		if compact {
-			line = fmt.Sprintf("- [TEAM %s/%s] %s%s", f.Scope, catLabel, f.Content, suffix)
+			line = fmt.Sprintf("- [TEAM %s/%s]%s %s%s", f.Scope, catLabel, pathPart, f.Content, suffix)
 		} else {
-			line = fmt.Sprintf("- **[%s / %s TEAM]**%s %s%s", f.Scope, catLabel, tagPart, f.Content, suffix)
+			line = fmt.Sprintf("- **[%s / %s TEAM]**%s%s %s%s", f.Scope, catLabel, tagPart, pathPart, f.Content, suffix)
 		}
 	} else {
 		if compact {
-			line = fmt.Sprintf("- [#%d %s/%s] %s%s", f.ID, f.Scope, catLabel, f.Content, suffix)
+			line = fmt.Sprintf("- [#%d %s/%s]%s %s%s", f.ID, f.Scope, catLabel, pathPart, f.Content, suffix)
 		} else {
-			line = fmt.Sprintf("- **[%s / %s #%d]**%s %s%s", f.Scope, catLabel, f.ID, tagPart, f.Content, suffix)
+			line = fmt.Sprintf("- **[%s / %s #%d]**%s%s %s%s", f.Scope, catLabel, f.ID, tagPart, pathPart, f.Content, suffix)
 		}
 	}
 	if len(f.Superseded) > 0 {
@@ -465,12 +612,14 @@ func formatFactLine(f domain.Fact, suffix string, compact bool) string {
 }
 
 func (s *Service) evaluateRelevance(ctx context.Context, rawScope, category, query string) (string, int, domain.Evaluator, []domain.Fact, []domain.ScoredFact, error) {
-	scA, scB := ScopesFor(rawScope, true)
-	var extraScopes []string
-	if strings.HasPrefix(scA, "project:") && s.IncludePersonalInProject(ctx) {
-		extraScopes = append(extraScopes, "personal")
-	}
-	facts, err := s.loadQueryFacts(ctx, scA, scB, category, extraScopes...)
+	scA := domain.NormalizeScope(rawScope)
+	layers := s.ExpandProjectScopeChain(ctx, scA, "")
+	facts, _, err := s.LoadActiveFactsForChain(ctx, ChainLoadOptions{
+		Layers:          layers,
+		Category:        category,
+		IncludeGlobal:   strings.HasPrefix(scA, "project:"),
+		IncludePersonal: strings.HasPrefix(scA, "project:") && s.IncludePersonalInProject(ctx),
+	})
 	if err != nil {
 		return scA, 0, nil, nil, nil, err
 	}
@@ -515,7 +664,7 @@ func (s *Service) CommitMemory(ctx context.Context, candidateFact, category stri
 	return s.CommitMemoryFull(ctx, candidateFact, category, "", "", rawScope)
 }
 
-func (s *Service) CommitMemoryFull(ctx context.Context, candidateFact, category, subCategory, rawTags, rawScope string) (string, error) {
+func (s *Service) CommitMemoryFull(ctx context.Context, candidateFact, category, subCategory, rawTags, rawScope string, extraOpts ...CommitOptions) (string, error) {
 	candidateFact = strings.TrimSpace(candidateFact)
 	if candidateFact == "" {
 		return "", fmt.Errorf("candidate_fact cannot be empty")
@@ -526,6 +675,17 @@ func (s *Service) CommitMemoryFull(ctx context.Context, candidateFact, category,
 	}
 	if reason := domain.CheckSecurityGuard(candidateFact); reason != "" {
 		return fmt.Sprintf("REJECTED (security guard: %s)", reason), nil
+	}
+
+	var opt CommitOptions
+	if len(extraOpts) > 0 {
+		opt = extraOpts[0]
+	}
+	if opt.SubCategory == "" {
+		opt.SubCategory = subCategory
+	}
+	if opt.RawTags == "" {
+		opt.RawTags = rawTags
 	}
 
 	existing, err := s.LoadActiveFacts(ctx, targetScope, targetScope, "")
@@ -543,14 +703,14 @@ func (s *Service) CommitMemoryFull(ctx context.Context, candidateFact, category,
 	if err != nil {
 		return "", err
 	}
-	return s.applyEvaluatedCommit(ctx, targetScope, candidateFact, category, subCategory, rawTags, dec)
+	return s.applyEvaluatedCommit(ctx, targetScope, candidateFact, category, opt, dec)
 }
 
-func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candidateFact, category, subCategory, rawTags string, dec domain.MutationDecision) (string, error) {
+func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candidateFact, category string, opt CommitOptions, dec domain.MutationDecision) (string, error) {
 	domain.ApplyDecisionSemantics(&dec)
 
 	explicitCat := strings.TrimSpace(category)
-	explicitSub := strings.TrimSpace(subCategory)
+	explicitSub := strings.TrimSpace(opt.SubCategory)
 	if idx := strings.Index(explicitCat, "/"); idx > 0 {
 		if explicitSub == "" {
 			explicitSub = strings.TrimSpace(explicitCat[idx+1:])
@@ -568,14 +728,16 @@ func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candida
 	cat, subCat := domain.SplitCategoryAndSub(targetScope, catInput, subInput)
 
 	mergedTags := append([]string{}, dec.Tags...)
-	if strings.TrimSpace(rawTags) != "" {
-		parts := strings.FieldsFunc(rawTags, func(r rune) bool {
+	if strings.TrimSpace(opt.RawTags) != "" {
+		parts := strings.FieldsFunc(opt.RawTags, func(r rune) bool {
 			return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '#'
 		})
 		mergedTags = append(mergedTags, parts...)
 	}
 	tags := domain.NormalizeTags(targetScope, mergedTags)
 	tagStr := strings.Join(tags, " ")
+	normPaths := domain.NormalizePathGlobs(opt.Paths)
+	pathsStr := domain.EncodePathGlobs(normPaths)
 
 	acc := s.CurrentAccount(ctx)
 	targetIDs := dec.ConflictFactIDs
@@ -583,14 +745,29 @@ func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candida
 		targetIDs = []int64{dec.ConflictFactID}
 	}
 
+	expandedTargetScopes, _ := s.ExpandScopesWithAliases(ctx, []string{targetScope})
+	if len(expandedTargetScopes) == 0 {
+		expandedTargetScopes = []string{targetScope}
+	}
+	scPlaceholders := make([]string, len(expandedTargetScopes))
+	scArgs := make([]any, len(expandedTargetScopes))
+	for i, sc := range expandedTargetScopes {
+		scPlaceholders[i] = "?"
+		scArgs[i] = sc
+	}
+	scopeInClause := "scope IN (" + strings.Join(scPlaceholders, ", ") + ")"
+
 	privSQL, privArgs := s.privateScopeSQL(ctx, "", false)
 	if dec.Action == "IGNORE" && len(targetIDs) > 0 {
 		_ = s.withTx(ctx, func(tx *sql.Tx) error {
 			for _, id := range targetIDs {
-				qArgs := append([]any{id, targetScope}, privArgs...)
+				qArgs := make([]any, 0, 1+len(scArgs)+len(privArgs))
+				qArgs = append(qArgs, id)
+				qArgs = append(qArgs, scArgs...)
+				qArgs = append(qArgs, privArgs...)
 				_, _ = tx.ExecContext(ctx,
 					`UPDATE memories SET confidence = MIN(1.0, 1.0 - (1.0 - confidence) * 0.8)
-					 WHERE id = ? AND scope = ? AND `+privSQL+` AND active = 1`,
+					 WHERE id = ? AND `+scopeInClause+` AND `+privSQL+` AND active = 1`,
 					qArgs...)
 			}
 			return nil
@@ -600,9 +777,35 @@ func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candida
 	}
 
 	th := s.GetThresholds(ctx)
-	if dec.IsPermanent < th.MinPermanent || dec.Confidence < th.MinConfidence || dec.Action == "IGNORE" {
+	if !opt.UserApproved && (dec.IsPermanent < th.MinPermanent || dec.Confidence < th.MinConfidence || dec.Action == "IGNORE") {
 		s.MarkTurnScopeMutatedCtx(ctx, targetScope)
-		return fmt.Sprintf("SKIPPED (scope=%s, perm=%.2f, conf=%.2f, action=%s)", targetScope, dec.IsPermanent, dec.Confidence, dec.Action), nil
+		tierLabel := strings.TrimSpace(dec.Tier)
+		if tierLabel == "" {
+			tierLabel = "unspecified"
+		}
+		var reasons []string
+		if dec.IsPermanent < th.MinPermanent {
+			reasons = append(reasons, fmt.Sprintf("perm=%.2f < min %.2f", dec.IsPermanent, th.MinPermanent))
+		} else {
+			reasons = append(reasons, fmt.Sprintf("perm=%.2f >= min %.2f", dec.IsPermanent, th.MinPermanent))
+		}
+		if dec.Confidence < th.MinConfidence {
+			reasons = append(reasons, fmt.Sprintf("conf=%.2f < min %.2f", dec.Confidence, th.MinConfidence))
+		} else {
+			reasons = append(reasons, fmt.Sprintf("conf=%.2f >= min %.2f", dec.Confidence, th.MinConfidence))
+		}
+		return fmt.Sprintf("SKIPPED (scope=%s, tier=%s, %s, action=%s; pass user_approved=true only if the user explicitly requested saving this rule)",
+			targetScope, tierLabel, strings.Join(reasons, ", "), dec.Action), nil
+	}
+
+	storeConf := dec.Confidence
+	if opt.UserApproved {
+		if dec.Action == "IGNORE" {
+			dec.Action = "INSERT"
+		}
+		if storeConf < th.MinConfidence {
+			storeConf = th.MinConfidence
+		}
 	}
 
 	pinned := 0
@@ -614,34 +817,51 @@ func (s *Service) applyEvaluatedCommit(ctx context.Context, targetScope, candida
 	if subCat != "" {
 		catDisplay = cat + "/" + subCat
 	}
+	extraMeta := ""
+	if len(normPaths) > 0 {
+		extraMeta += fmt.Sprintf(", paths=%v", normPaths)
+	}
+	if opt.UserApproved {
+		extraMeta += ", approved=user"
+	}
 	var (
 		newID      int64
 		status     string
 		actionKind = "commit"
 	)
+	if opt.UserApproved {
+		actionKind = "commit_approved"
+	}
 	if err := s.withTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO memories (scope, account, category, sub_category, tags, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-			targetScope, acc, cat, subCat, tagStr, strings.TrimSpace(candidateFact), dec.Confidence, pinned)
+			`INSERT INTO memories (scope, account, category, sub_category, tags, paths, content, confidence, pinned, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+			targetScope, acc, cat, subCat, tagStr, pathsStr, strings.TrimSpace(candidateFact), storeConf, pinned)
 		if err != nil {
 			return err
 		}
 		newID, _ = res.LastInsertId()
 		if dec.Action == "OVERWRITE" && len(targetIDs) > 0 {
-			actionKind = "overwrite"
+			if opt.UserApproved {
+				actionKind = "overwrite_approved"
+			} else {
+				actionKind = "overwrite"
+			}
 			for _, oldID := range targetIDs {
-				qArgs := append([]any{newID, oldID, targetScope}, privArgs...)
+				qArgs := make([]any, 0, 2+len(scArgs)+len(privArgs))
+				qArgs = append(qArgs, newID, oldID)
+				qArgs = append(qArgs, scArgs...)
+				qArgs = append(qArgs, privArgs...)
 				_, err := tx.ExecContext(ctx,
 					`UPDATE memories SET active = 0, superseded_by = ?
-					 WHERE id = ? AND scope = ? AND `+privSQL+` AND active = 1`,
+					 WHERE id = ? AND `+scopeInClause+` AND `+privSQL+` AND active = 1`,
 					qArgs...)
 				if err != nil {
 					return err
 				}
 			}
-			status = fmt.Sprintf("OVERWRITTEN (id=%d superseded %v, scope=%s, category=%s, tags=%v, pinned=%v)", newID, targetIDs, targetScope, catDisplay, tags, pinned == 1)
+			status = fmt.Sprintf("OVERWRITTEN (id=%d superseded %v, scope=%s, category=%s, tags=%v, pinned=%v%s)", newID, targetIDs, targetScope, catDisplay, tags, pinned == 1, extraMeta)
 		} else {
-			status = fmt.Sprintf("COMMITTED (id=%d, scope=%s, category=%s, tags=%v, pinned=%v)", newID, targetScope, catDisplay, tags, pinned == 1)
+			status = fmt.Sprintf("COMMITTED (id=%d, scope=%s, category=%s, tags=%v, pinned=%v%s)", newID, targetScope, catDisplay, tags, pinned == 1, extraMeta)
 		}
 		return nil
 	}); err != nil {

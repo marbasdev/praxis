@@ -318,8 +318,8 @@ func (s *Service) evaluateGuardrailPlanChunks(
 	minProb float64,
 	enforceDeadline bool,
 ) chunkedVerifyOutcome {
-	scA, scB := memory.ScopesFor(scope, true)
-	rules, err := s.loadEnforceableFacts(ctx, scA, scB)
+	scA := domain.NormalizeScope(scope)
+	rules, err := s.loadEnforceableFactsForEvent(ctx, ev, scope)
 	if err != nil || len(rules) == 0 {
 		return chunkedVerifyOutcome{VerifyErr: err}
 	}

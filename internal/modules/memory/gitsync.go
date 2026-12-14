@@ -30,7 +30,15 @@ func (s *Service) RememberRepoPath(ctx context.Context, rawScope, repoDir string
 		return
 	}
 	if root := git.ResolveRoot(repoDir); root != "" {
-		sqlite.SetStoredRepoPath(ctx, s.db, sc, root)
+		cleanRoot := filepath.Clean(root)
+		s.autoLinkRepoPathAliases(ctx, sc, cleanRoot)
+		sqlite.SetStoredRepoPath(ctx, s.db, sc, cleanRoot)
+		for _, anc := range git.CanonicalScopeChain(ctx, cleanRoot) {
+			if anc.Scope != "" && anc.Root != "" && filepath.Clean(anc.Root) != cleanRoot && anc.Scope != sc {
+				s.autoLinkRepoPathAliases(ctx, anc.Scope, anc.Root)
+				sqlite.SetStoredRepoPath(ctx, s.db, anc.Scope, anc.Root)
+			}
+		}
 	}
 }
 
@@ -177,8 +185,12 @@ func (s *Service) InspectRepoSync(ctx context.Context, sessionID, rawScope, repo
 	)
 }
 
-func (s *Service) CommitBatch(ctx context.Context, facts []string, category, rawScope, repoDir, syncedCommit string) (string, error) {
+func (s *Service) CommitBatch(ctx context.Context, facts []string, category, rawScope, repoDir, syncedCommit string, extraOpts ...CommitOptions) (string, error) {
 	targetScope := domain.NormalizeScope(rawScope)
+	var opt CommitOptions
+	if len(extraOpts) > 0 {
+		opt = extraOpts[0]
+	}
 	var clean []string
 	for _, f := range facts {
 		if t := strings.TrimSpace(f); t != "" {
@@ -205,7 +217,7 @@ func (s *Service) CommitBatch(ctx context.Context, facts []string, category, raw
 
 	var lines []string
 	if len(clean) == 1 {
-		res, err := s.CommitMemory(ctx, clean[0], category, targetScope)
+		res, err := s.CommitMemoryFull(ctx, clean[0], category, opt.SubCategory, opt.RawTags, targetScope, opt)
 		if err != nil {
 			return "", err
 		}
@@ -289,7 +301,7 @@ func (s *Service) CommitBatch(ctx context.Context, facts []string, category, raw
 				lines = append(lines, slots[i].skipMsg)
 				continue
 			}
-			res, err := s.applyEvaluatedCommit(ctx, targetScope, fact, category, "", "", slots[i].dec)
+			res, err := s.applyEvaluatedCommit(ctx, targetScope, fact, category, opt, slots[i].dec)
 			if err != nil {
 				return "", err
 			}

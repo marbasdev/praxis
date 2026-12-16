@@ -17,7 +17,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Unified Daemon & Team Server** | Auto-spawns on first MCP/hook call locally; `praxis serve` runs an authenticated multi-user server with concurrent SQLite `WAL` reads and SSE domain push. | `/mcp`, `/healthz`, `/api/daemon/{status,mcp,hook,export,import}`, `/api/events` |
 | **Write Gate & Bundles** | Drops transient chatter via a 3D specificity rubric (with `user_approved` score override & `paths` globs), atomically retires conflicting rules (`1:N`), and exports/imports `praxis.bundle.v1` JSON bundles. | `memories` (`pinned`, `paths`, `superseded_by`, `refine_cursor_log_id`), `scope_aliases` |
-| **Session Delta & Scope Chain** | Walks enclosing `.git` chains (`Outer → Inner` + session `anchor`/`cwd`/`touched` union & subagent `agent_id` isolation), skips delivered rules (`0` repeat eval), and auto-restores after `/compact`. | `session_sent`, `session_updates`, `session_compacts`, `session_workspaces` |
+| **Session Delta & Scope Chain** | Walks enclosing `.git` chains (`Outer → Inner` + session `anchor`/`cwd`/`touched` & `active_paths` JIT delta union, subagent `agent_id` isolation), skips delivered rules (`0` repeat eval), and auto-restores after `/compact`. | `session_sent`, `session_updates`, `session_compacts`, `session_workspaces` |
 | **Per-Task Model Routing** | Routes fast judgment (`relevance`, `mutation`, `verify`, `calibrate`) to `0`-output-token engines and synthesis (`consolidate`, `progress`, `taxonomy`) to companion models. | 7 `EvalTask` routes, `eval_telemetry` metrics, `429`/`503` fallback |
 | **Auth & 4-Tier Isolation** | Authenticates via SHA-256 tokens (`prx_*`) and HMAC-SHA256 `HttpOnly` session/switcher cookies; shares team/project rules while isolating `global` & `personal` per account. | `users`, `internal_secrets`, in-memory `.praxis/TEAM_RULES.md` cache |
 
@@ -25,7 +25,7 @@ flowchart LR
 1. **Read-Only Bypass, SSOT Redirect & Pre-Mutate Gate (`PreToolUse`)**: Read-only native/MCP/graph-CLI tools (and unchanged mid-turn `PreInvocation` steps) pass with `0` inference calls; external MCP durable rule writes redirect to Praxis SSOT, and unsaved prompt rule changes pause mutations until memory is updated first.
 2. **Upfront Shell & Batch-Code Gate (`PreToolUse`)**: Irreversible shell commands, batch code (`REPL` · `run_workflow`), and plan checks are verified upfront—hard invariants block (`Deny`) immediately, while confirmation-gated rules check the transcript `(Assistant Proposal ↔ User Reply)` pair and delegate unconfirmed actions to native host approval prompts (`force_ask` · `ask`).
 3. **Zero-Stall Edit & Refactor Snapshots (`PreToolUse`)**: Native and external MCP file edits/refactors (`call_mcp_tool` · `mcp__*`) proceed without per-edit inference latency, snapshotting touched files and pre-refactor Git dirty baselines once in `turn_pending_edits`.
-4. **Turn-End Auto-Fix (`Stop`), Commit Gate & Rule Refinement**: Cumulative diffs are verified once per scope at turn end for self-correction (backed by auto-ensured `git-precommit` across `core.hooksPath` and worktrees), and cursor-tracked `guardrail_logs` friction refines active rules on demand in the Web Console.
+4. **Turn-End Auto-Fix (`Stop`), Commit Gate & Rule Refinement**: Cumulative diffs are verified once per scope at turn end for self-correction (backed by auto-ensured `git-precommit` across `core.hooksPath` and worktrees), and cursor-tracked `guardrail_logs` friction refines active rules (`<= 180` chars + `suggested_paths` globs) on demand in the Web Console.
 
 ---
 
@@ -66,7 +66,7 @@ flowchart LR
 | `verify_plan_against_memory` | Check a proposed command or implementation plan against active local and team rules across the scope chain |
 | `manage_memory` | `list` · `update` · `move` · `copy` · `rename_scope` · `alias_scope` · `forget` · `undo` · `consolidate` (`<= 180` chars) · `purge` · `skip_onboarding` · `reset_onboarding` |
 | `project_progress` | Manage the chronological project activity feed (`record` · `update` · `list` · `sync` · `delete`) |
-| `team_rules` | Manage `.praxis/TEAM_RULES.md` (`list` · `sync` · `add` · `promote` · `update` · `remove` · `resolve_conflict` · `duplicates` · `clean_duplicates` · `set_config`) |
+| `team_rules` | Manage `.praxis/TEAM_RULES.md` (`list` · `sync` · `add` · `promote` · `update` · `remove` · `resolve_conflict` · `duplicates` · `clean_duplicates` · `set_config`; supports `(paths: ...)` globs) |
 | `praxis://playbook/memory-curator` | Built-in onboarding and curation playbook resource (paired with the `memory-curator` prompt) |
 
 ---

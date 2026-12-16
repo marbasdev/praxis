@@ -448,6 +448,7 @@ var enTranslations = map[string]string{
 	"gr_refine_orig_snippets":    "Original rule & blocked snippets",
 	"gr_refine_hits":             "blocked",
 	"gr_refine_foot":             "Checked items update the rule in place; unchecked items keep current wording and skip these logs.",
+	"gr_refine_paths_ph":         "Optional path globs (e.g. internal/transport/http/**, **/*.go)",
 	"btn_apply_gr_refine":        "Apply Refinements",
 	"btn_dismiss_gr_refine":      "Keep All As-Is (Dismiss)",
 	"btn_gr_refine_row":          "Refine",

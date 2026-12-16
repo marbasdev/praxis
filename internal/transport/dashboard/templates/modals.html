@@ -730,10 +730,14 @@
                 <span class="badge b-danger">{{$it.HitCount}} {{t $.Lang "gr_refine_hits"}}</span>
                 {{if $it.Reason}}<span style="font-size:0.75rem;color:var(--muted);font-weight:600;">{{$it.Reason}}</span>{{end}}
               </label>
-              <span style="font-family:var(--mono);font-size:0.71rem;" :style="txt.length > 220 ? 'color:var(--warn)' : 'color:var(--muted)'" x-text="txt.length + ' / 220'"></span>
+              <span style="font-family:var(--mono);font-size:0.71rem;" :style="txt.length > 180 ? 'color:var(--warn)' : 'color:var(--muted)'" x-text="txt.length + ' / 180'"></span>
             </div>
 
             <textarea name="item_{{$idx}}_content" rows="2" x-model="txt" :disabled="!checked" style="font-size:0.79rem;"></textarea>
+            {{if hasPrefix $it.Scope "project:"}}
+            <input name="item_{{$idx}}_paths" class="input" value="{{joinCSV $it.SuggestedPaths}}" :disabled="!checked"
+              placeholder="{{t $.Lang "gr_refine_paths_ph"}}" style="font-family:var(--mono);font-size:0.74rem;padding:0.28rem 0.5rem;">
+            {{end}}
 
             <details class="prog-detail-fold">
               <summary>{{t $.Lang "gr_refine_orig_snippets"}}</summary>

@@ -169,7 +169,7 @@ func (s *Service) collectRevokedSessionItems(ctx context.Context, sessionID stri
 			if sub != "" {
 				catLabel = cat + "/" + sub
 			}
-			fmt.Fprintf(&sb, "- **[REVOKED %s / %s #%d]** ~~%s~~ *(Deprecated/Deleted — ignore any earlier occurrence in this conversation)*\n", sc, catLabel, id, content)
+			fmt.Fprintf(&sb, "- **[REVOKED %s / %s #%d]** ~~%s~~ *(ignore earlier)*\n", sc, catLabel, id, content)
 		}
 	}
 	if len(revokedIDs) > 0 {
@@ -266,7 +266,7 @@ func (s *Service) applySessionSuperseded(ctx context.Context, sessionID string, 
 			if it.sub != "" {
 				catLabel = it.cat + "/" + it.sub
 			}
-			fmt.Fprintf(&fallback, "- **[REVOKED %s / %s #%d]** ~~%s~~ *(Superseded by #%d — ignore any earlier occurrence in this conversation)*\n",
+			fmt.Fprintf(&fallback, "- **[REVOKED %s / %s #%d]** ~~%s~~ *(Superseded by #%d)*\n",
 				it.sc, catLabel, it.id, it.content, rootID)
 		}
 		consumed = append(consumed, it.id)
@@ -389,7 +389,7 @@ func (s *Service) QuerySessionMemoryChain(ctx context.Context, sessionID, curren
 	for _, f := range pendingUpdatedFacts {
 		prev := pendingUpd[f.ID]
 		suf := fmt.Sprintf(" *(Updated #%d — replaces earlier text: %s)*", f.ID, prev)
-		if f.Pinned && !f.IsTeam() {
+		if sessionID == "" && f.Pinned && !f.IsTeam() {
 			suf = " *(Core Rule)*" + suf
 		}
 		matched = append(matched, matchedItem{fact: f, suffix: suf})
@@ -397,7 +397,7 @@ func (s *Service) QuerySessionMemoryChain(ctx context.Context, sessionID, curren
 	}
 	for _, f := range unsentPinned {
 		suf := ""
-		if !f.IsTeam() {
+		if sessionID == "" && !f.IsTeam() {
 			suf = " *(Core Rule)*"
 		}
 		matched = append(matched, matchedItem{fact: f, suffix: suf})
@@ -726,6 +726,40 @@ func (s *Service) ActiveTurnOverride(ctx context.Context, sessionID, rawScope, f
 	return out
 }
 
+func (s *Service) HasUnsentPathScopedFacts(ctx context.Context, sessionID string, opts ChainLoadOptions) bool {
+	if s == nil {
+		return false
+	}
+	sid := domain.ScopedSessionID(ctx, sessionID)
+	opts.FilterPaths = true
+	if len(opts.Layers) > 0 && !opts.IncludePersonal {
+		for _, l := range opts.Layers {
+			if strings.HasPrefix(domain.NormalizeScope(l.Scope), "project:") && s.IncludePersonalInProject(ctx) {
+				opts.IncludePersonal = true
+				break
+			}
+		}
+	}
+	facts, _, err := s.LoadActiveFactsForChain(ctx, opts)
+	if err != nil || len(facts) == 0 {
+		return false
+	}
+	seen := s.snapshotSessionSeen(ctx, sid, false)
+	pendingUpd := s.pendingSessionUpdates(ctx, sid, false)
+	for _, f := range facts {
+		if len(f.Paths) == 0 {
+			continue
+		}
+		if !seen[f.ID] {
+			return true
+		}
+		if _, upd := pendingUpd[f.ID]; upd {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) CanSkipMidTurnContext(ctx context.Context, sessionID, prompt, scopesSig string) bool {
 	if s == nil {
 		return false
@@ -752,7 +786,28 @@ func (s *Service) CanSkipMidTurnContext(ctx context.Context, sessionID, prompt, 
 	return true
 }
 
-func (s *Service) RecordMidTurnContextStamp(ctx context.Context, sessionID, prompt, scopesSig string) {
+func (s *Service) CanSkipMidTurnBaseContext(ctx context.Context, sessionID, prompt, baseSig string) bool {
+	if s == nil {
+		return false
+	}
+	sid := domain.ScopedSessionID(ctx, sessionID)
+	inp := strings.TrimSpace(prompt)
+	if sid == "" || inp == "" || baseSig == "" {
+		return false
+	}
+	curBus := s.bus.Seq()
+	curNotice := s.noticeSeq.Load()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sent[sid] == nil {
+		return false
+	}
+	stamp, ok := s.turnCache[sid]
+	return ok && stamp.prompt == inp && stamp.baseSig == baseSig && stamp.busSeq == curBus && stamp.noticeSeq == curNotice
+}
+
+func (s *Service) RecordMidTurnContextStamp(ctx context.Context, sessionID, prompt, scopesSig string, baseSig ...string) {
 	if s == nil {
 		return
 	}
@@ -761,9 +816,14 @@ func (s *Service) RecordMidTurnContextStamp(ctx context.Context, sessionID, prom
 	if sid == "" || inp == "" {
 		return
 	}
+	bSig := ""
+	if len(baseSig) > 0 {
+		bSig = baseSig[0]
+	}
 	stamp := midTurnContextStamp{
 		prompt:    inp,
 		scopesSig: scopesSig,
+		baseSig:   bSig,
 		busSeq:    s.bus.Seq(),
 		noticeSeq: s.noticeSeq.Load(),
 	}

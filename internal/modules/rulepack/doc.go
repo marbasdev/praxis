@@ -371,6 +371,8 @@ func applyRuleField(r *domain.TeamRule, field, val string) error {
 		r.How = strings.TrimSpace(val)
 	case "where":
 		r.Where = stripBackticks(val)
+	case "paths":
+		r.Paths = domain.NormalizePathGlobs(strings.Split(stripBackticks(val), ","))
 	case "added":
 		parts := strings.SplitN(val, "·", 2)
 		if len(parts) != 2 {
@@ -441,6 +443,14 @@ func parseCompactRuleBody(body, explicitKey, scope, category, fileHash string, p
 			}
 		}
 	}
+	var paths []string
+	if strings.HasPrefix(body, "(paths:") {
+		if endPaths := strings.IndexByte(body, ')'); endPaths > len("(paths:") {
+			rawGlobs := strings.TrimSpace(body[len("(paths:"):endPaths])
+			paths = domain.NormalizePathGlobs(strings.Split(stripBackticks(rawGlobs), ","))
+			body = strings.TrimSpace(body[endPaths+1:])
+		}
+	}
 
 	const sep = " · "
 	dateSep := strings.LastIndex(body, sep)
@@ -469,6 +479,7 @@ func parseCompactRuleBody(body, explicitKey, scope, category, fileHash string, p
 		Scope:       domain.NormalizeScope(scope),
 		Category:    category,
 		SubCategory: sub,
+		Paths:       paths,
 		Pinned:      pinned,
 		Title:       title,
 		AddedBy:     addedBy,

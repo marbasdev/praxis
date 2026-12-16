@@ -236,6 +236,7 @@ func InitSchema(db *sql.DB) error {
 			scope TEXT NOT NULL,
 			role TEXT NOT NULL DEFAULT 'cwd',
 			repo_path TEXT NOT NULL DEFAULT '',
+			active_paths TEXT NOT NULL DEFAULT '',
 			seq INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (session_id, scope)
@@ -327,6 +328,7 @@ func InitSchema(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE turn_state ADD COLUMN stop_retry INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_turn_state_scope ON turn_state(scope, updated_at)`)
 	_, _ = db.Exec(`ALTER TABLE session_sent ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP`)
+	_, _ = db.Exec(`ALTER TABLE session_workspaces ADD COLUMN active_paths TEXT NOT NULL DEFAULT ''`)
 	SweepTransientSessionTables(context.Background(), db)
 	_, _ = db.Exec(`DELETE FROM project_progress WHERE source = 'session_auto'`)
 	return nil

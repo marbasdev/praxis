@@ -13,24 +13,25 @@ import (
 )
 
 func registerTeamRuleTool(srv *server.MCPServer, deps Deps, resolver *ScopeResolver) {
-	scopeDesc := "Project scope ('project:<name>', auto-detected from repo if omitted)."
-	accountDesc := "User account key fallback (defaults to PRAXIS_ACCOUNT/AGY_ACCOUNT/OS user)."
+	scopeDesc := "Project scope ('project:<name>', auto)."
+	accountDesc := "Account key fallback."
 
 	srv.AddTool(mcp.NewTool("team_rules",
-		mcp.WithDescription("Manage declarative Git Team Rule Pack (.praxis/TEAM_RULES.md): 'list', 'sync', 'add', 'promote', 'update', 'remove', 'resolve_conflict', 'duplicates', 'clean_duplicates', 'set_config'."),
-		mcp.WithString("action", mcp.Required(), mcp.Description("'list', 'sync', 'add', 'promote', 'update', 'remove', 'resolve_conflict', 'duplicates', 'clean_duplicates', or 'set_config'.")),
-		mcp.WithNumber("id", mcp.Description("1-based rule/conflict index from 'list' (for update/remove/resolve_conflict), or local memory ID (for promote/clean_duplicates).")),
-		mcp.WithArray("ids", mcp.WithNumberItems(), mcp.Description("Local memory IDs (for batch clean_duplicates).")),
-		mcp.WithString("content", mcp.Description("Rule description (for add/update), or trimmed_content override (for clean_duplicates).")),
-		mcp.WithString("decision", mcp.Description("Conflict decision ('adopt_team', 'local_override', 'mark_updated') or cleanup action ('delete', 'trim').")),
-		mcp.WithString("note", mcp.Description("Optional override rationale note.")),
-		mcp.WithString("category", mcp.Description("Optional category or 'category/sub_category'.")),
-		mcp.WithString("sub_category", mcp.Description("Optional sub-category slug.")),
-		mcp.WithString("author", mcp.Description("Git handle for attribution (e.g. '@username'; defaults to local Git identity).")),
-		mcp.WithString("target_branch", mcp.Description("Target base branch (auto-detected if omitted).")),
-		mcp.WithBoolean("retire_local", mcp.Description("Deactivate promoted local memory after remote push completes (default false).")),
+		mcp.WithDescription("Manage Git Team Rule Pack (.praxis/TEAM_RULES.md)."),
+		mcp.WithString("action", mcp.Required(), mcp.Description("list|sync|add|promote|update|remove|resolve_conflict|duplicates|clean_duplicates|set_config.")),
+		mcp.WithNumber("id", mcp.Description("1-based list index (update/remove/resolve_conflict) or local memory ID (promote/clean_duplicates).")),
+		mcp.WithArray("ids", mcp.WithNumberItems(), mcp.Description("Local memory IDs (batch clean_duplicates).")),
+		mcp.WithString("content", mcp.Description("Rule text (add/update) or trimmed_content (clean_duplicates).")),
+		mcp.WithString("decision", mcp.Description("adopt_team|local_override|mark_updated (resolve_conflict) or delete|trim (clean_duplicates).")),
+		mcp.WithString("note", mcp.Description("Override rationale.")),
+		mcp.WithString("category", mcp.Description("Category or 'cat/sub'.")),
+		mcp.WithString("sub_category", mcp.Description("Sub-category slug.")),
+		mcp.WithArray("paths", mcp.WithStringItems(), mcp.Description("Repo-relative path globs restricting load/enforcement.")),
+		mcp.WithString("author", mcp.Description("Git handle (e.g. '@user'; auto).")),
+		mcp.WithString("target_branch", mcp.Description("Base branch (auto).")),
+		mcp.WithBoolean("retire_local", mcp.Description("Retire local memory after promote push.")),
 		mcp.WithString("scope", mcp.Description(scopeDesc)),
-		mcp.WithString("repo_path", mcp.Description("Git repository path (auto-detected if omitted).")),
+		mcp.WithString("repo_path", mcp.Description("Repo path (auto).")),
 		mcp.WithString("account", mcp.Description(accountDesc)),
 	), handleTeamRuleTool(deps, resolver))
 }
@@ -127,9 +128,10 @@ func handleTeamRuleTool(deps Deps, resolver *ScopeResolver) server.ToolHandlerFu
 			}
 			rawText := trimmedArg(req, "content")
 			_, hasSub := args["sub_category"]
+			_, hasPaths := args["paths"]
 			authorOverride := trimmedArg(req, "author")
-			if rawText == "" && cat == "" && !hasSub && sub == "" && authorOverride == "" {
-				return mcp.NewToolResultError("provide updated content, category, or sub_category for update"), nil
+			if rawText == "" && cat == "" && !hasSub && sub == "" && !hasPaths && authorOverride == "" {
+				return mcp.NewToolResultError("provide updated content, category, sub_category, or paths for update"), nil
 			}
 			updCat := target.Category
 			if cat != "" {
@@ -138,6 +140,10 @@ func handleTeamRuleTool(deps Deps, resolver *ScopeResolver) server.ToolHandlerFu
 			updSub := target.SubCategory
 			if hasSub || sub != "" {
 				updSub = domain.NormalizeSubCategory(sub)
+			}
+			updPaths := target.Paths
+			if hasPaths {
+				updPaths = domain.NormalizePathGlobs(req.GetStringSlice("paths", nil))
 			}
 			updTitle := target.Title
 			if rawText != "" {
@@ -164,6 +170,7 @@ func handleTeamRuleTool(deps Deps, resolver *ScopeResolver) server.ToolHandlerFu
 				Updated: domain.TeamRule{
 					Category:    updCat,
 					SubCategory: updSub,
+					Paths:       updPaths,
 					Title:       updTitle,
 					AddedBy:     updAuthor,
 				},
@@ -293,6 +300,9 @@ func applyTeamRuleOverrides(prop *domain.RulePlacementProposal, scope, cat, sub 
 	if author := domain.NormalizeGitHandle(mcp.ParseString(req, "author", "")); author != "" {
 		prop.AddedBy = author
 	}
+	if _, hasPaths := req.GetArguments()["paths"]; hasPaths {
+		prop.Paths = domain.NormalizePathGlobs(req.GetStringSlice("paths", nil))
+	}
 	prop.RuleKey = domain.ComputeRuleKey(prop.Category, prop.Title)
 	prop.Pinned = true
 }
@@ -375,8 +385,12 @@ func formatTeamRuleListMD(ctx context.Context, rp *rulepack.Service, sc, repoDir
 		if r.Resolution != "" && r.Resolution != domain.RuleStateAdopted {
 			statusBadge = " [" + r.Resolution + "]"
 		}
-		fmt.Fprintf(&sb, "%d. (%s)%s %s · `%s` · `%s`\n",
-			i+1, catLabel, statusBadge, r.Title, r.AddedBy, r.AddedAt)
+		pathBadge := ""
+		if len(r.Paths) > 0 {
+			pathBadge = fmt.Sprintf(" (paths: %s)", strings.Join(r.Paths, ", "))
+		}
+		fmt.Fprintf(&sb, "%d. (%s)%s%s %s · `%s` · `%s`\n",
+			i+1, catLabel, statusBadge, pathBadge, r.Title, r.AddedBy, r.AddedAt)
 	}
 	return strings.TrimSpace(sb.String())
 }

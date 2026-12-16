@@ -448,6 +448,7 @@ var koTranslations = map[string]string{
 	"gr_refine_orig_snippets":    "원본 규칙 · 차단 스니펫 보기",
 	"gr_refine_hits":             "회 차단",
 	"gr_refine_foot":             "체크한 항목은 원문을 갱신하고, 체크 해제한 항목은 현행 문구를 유지하며 이번 차단 이력을 스킵합니다.",
+	"gr_refine_paths_ph":         "선택 경로 glob 필터 (예: internal/transport/http/**, **/*.go)",
 	"btn_apply_gr_refine":        "선택 다듬기 반영",
 	"btn_dismiss_gr_refine":      "모두 현행 유지 (이력 스킵)",
 	"btn_gr_refine_row":          "다듬기",

@@ -151,7 +151,7 @@ func (s *Service) loadEnforceableFactsForEvent(ctx context.Context, ev Normalize
 				seenTeam[f.Scope+"|"+f.RuleKey] = true
 			}
 		}
-		expandedScopes, _ := s.mem.ExpandScopesWithAliases(ctx, orderedScopes)
+		expandedScopes, aliasToBase := s.mem.ExpandScopesWithAliases(ctx, orderedScopes)
 		var extra []domain.Fact
 		var rerr error
 		if mp, ok := s.rp.(interface {
@@ -171,10 +171,25 @@ func (s *Service) loadEnforceableFactsForEvent(ctx context.Context, ev Normalize
 		var missingTeam []domain.Fact
 		for _, f := range extra {
 			key := f.Scope + "|" + f.RuleKey
-			if !seenTeam[key] {
-				seenTeam[key] = true
-				missingTeam = append(missingTeam, f)
+			if seenTeam[key] {
+				continue
 			}
+			if filterPaths && len(f.Paths) > 0 {
+				fsc := domain.NormalizeScope(f.Scope)
+				base := aliasToBase[fsc]
+				var rels []string
+				if base != "" {
+					rels = append(rels, activeRelPaths[base]...)
+				}
+				if base != fsc {
+					rels = append(rels, activeRelPaths[fsc]...)
+				}
+				if !domain.MatchPathGlobs(f.Paths, rels) {
+					continue
+				}
+			}
+			seenTeam[key] = true
+			missingTeam = append(missingTeam, f)
 		}
 		if len(missingTeam) > 0 {
 			loaded = append(missingTeam, loaded...)

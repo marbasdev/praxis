@@ -42,6 +42,27 @@ func TestInsertRule_ScaffoldAndRoundTrip(t *testing.T) {
 	if got.RuleKey != wantKey || !got.Pinned || got.SubCategory != "workflow" || got.Title != "Keep acyclic unidirectional package layering" || got.AddedBy != "@marbas" || got.AddedAt != "2026-11-14" {
 		t.Fatalf("unexpected parsed rule: %+v", got)
 	}
+
+	raw2, err := InsertRule(raw, "project:praxis", domain.RulePlacementProposal{
+		Category:    "convention",
+		SubCategory: "http",
+		Paths:       []string{"internal/transport/http/**"},
+		Title:       "Validate loopback headers via security middleware",
+		AddedBy:     "@marbas",
+		AddedAt:     "2026-11-14",
+	})
+	if err != nil {
+		t.Fatalf("InsertRule with paths failed: %v", err)
+	}
+	doc2, err := ParseDocument(raw2, "project:praxis")
+	if err != nil || len(doc2.Rules) != 2 {
+		t.Fatalf("ParseDocument with paths failed: len=%d err=%v", len(doc2.Rules), err)
+	}
+	got2 := doc2.Rules[1]
+	wantKey2 := domain.ComputeRuleKey("convention", "Validate loopback headers via security middleware")
+	if got2.RuleKey != wantKey2 || len(got2.Paths) != 1 || got2.Paths[0] != "internal/transport/http/**" {
+		t.Fatalf("expected path-scoped team rule preserving title key, got: %+v", got2)
+	}
 }
 
 func TestInsertRule_SurgicalOrderingAndBytePreservation(t *testing.T) {

@@ -110,6 +110,31 @@ func computeActiveRelPaths(layers []domain.ScopeLayer, cwd string, targetPaths [
 	return out
 }
 
+func mergeActiveRelPaths(base, extra map[string][]string) map[string][]string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := make(map[string][]string, len(base)+len(extra))
+	seenByScope := make(map[string]map[string]bool, len(base)+len(extra))
+	addAll := func(src map[string][]string) {
+		for rawSc, list := range src {
+			sc := domain.NormalizeScope(rawSc)
+			if seenByScope[sc] == nil {
+				seenByScope[sc] = make(map[string]bool, len(list))
+			}
+			for _, p := range list {
+				if p != "" && !seenByScope[sc][p] {
+					seenByScope[sc][p] = true
+					out[sc] = append(out[sc], p)
+				}
+			}
+		}
+	}
+	addAll(base)
+	addAll(extra)
+	return out
+}
+
 func mergeSessionAndCurrentLayers(stored, current []domain.ScopeLayer) []domain.ScopeLayer {
 	if len(stored) == 0 {
 		return current
@@ -244,12 +269,17 @@ func (s *Service) resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEv
 				if wsc == sc {
 					repo := git.ResolveRoot(wroot)
 					sid := resolveHookSessionID(ctx, ev, sc)
+					relPaths := computeActiveRelPaths(layers, cwd, ev.TargetPaths, wroot)
+					if s != nil && s.mem != nil && ev.SessionID != "" && !domain.IsServerMode(ctx) &&
+						!(ev.Phase == domain.HookPhaseSessionStart && !strings.EqualFold(strings.TrimSpace(ev.Source), "compact")) {
+						relPaths = mergeActiveRelPaths(relPaths, s.mem.LoadSessionActivePaths(ctx, ev.SessionID))
+					}
 					return []hookWorkspaceTarget{{
 						Scope:          sc,
 						RepoDir:        repo,
 						RootDir:        domain.FirstNonEmpty(repo, filepath.Clean(wp)),
 						Layers:         layers,
-						ActiveRelPaths: computeActiveRelPaths(layers, cwd, ev.TargetPaths, wroot),
+						ActiveRelPaths: relPaths,
 					}}, sid
 				}
 			}
@@ -269,12 +299,17 @@ func (s *Service) resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEv
 			layers = []domain.ScopeLayer{{Scope: sc, Role: "target", RepoDir: repo}}
 		}
 		sid := resolveHookSessionID(ctx, ev, sc)
+		relPaths := computeActiveRelPaths(layers, cwd, ev.TargetPaths, root)
+		if s != nil && s.mem != nil && ev.SessionID != "" && !domain.IsServerMode(ctx) &&
+			!(ev.Phase == domain.HookPhaseSessionStart && !strings.EqualFold(strings.TrimSpace(ev.Source), "compact")) {
+			relPaths = mergeActiveRelPaths(relPaths, s.mem.LoadSessionActivePaths(ctx, ev.SessionID))
+		}
 		return []hookWorkspaceTarget{{
 			Scope:          sc,
 			RepoDir:        repo,
 			RootDir:        root,
 			Layers:         layers,
-			ActiveRelPaths: computeActiveRelPaths(layers, cwd, ev.TargetPaths, root),
+			ActiveRelPaths: relPaths,
 		}}, sid
 	}
 
@@ -386,8 +421,16 @@ func (s *Service) resolveHookWorkspaces(ctx context.Context, ev NormalizedHookEv
 		}
 	}
 
+	var storedActivePaths map[string][]string
+	if s != nil && s.mem != nil && ev.SessionID != "" && !domain.IsServerMode(ctx) &&
+		!(ev.Phase == domain.HookPhaseSessionStart && !strings.EqualFold(strings.TrimSpace(ev.Source), "compact")) {
+		storedActivePaths = s.mem.LoadSessionActivePaths(ctx, ev.SessionID)
+	}
 	for i := range targets {
-		targets[i].ActiveRelPaths = computeActiveRelPaths(targets[i].Layers, cwd, ev.TargetPaths, targets[i].RootDir)
+		targets[i].ActiveRelPaths = mergeActiveRelPaths(
+			computeActiveRelPaths(targets[i].Layers, cwd, ev.TargetPaths, targets[i].RootDir),
+			storedActivePaths,
+		)
 	}
 	return targets, sid
 }
@@ -541,7 +584,7 @@ func (s *Service) ExecuteHook(ctx context.Context, mode string, rawStdin []byte,
 	}
 }
 
-func buildTargetsStateSig(targets []hookWorkspaceTarget) string {
+func buildTargetsStateSig(targets []hookWorkspaceTarget, includePaths bool) string {
 	var sb strings.Builder
 	for i, t := range targets {
 		if i > 0 {
@@ -563,16 +606,46 @@ func buildTargetsStateSig(targets []hookWorkspaceTarget) string {
 					sb.WriteString("@none")
 				}
 			}
-			if rels := t.ActiveRelPaths[domain.NormalizeScope(l.Scope)]; len(rels) > 0 {
-				cp := append([]string(nil), rels...)
-				sort.Strings(cp)
-				sb.WriteByte('[')
-				sb.WriteString(strings.Join(cp, ","))
-				sb.WriteByte(']')
+			if includePaths {
+				if rels := t.ActiveRelPaths[domain.NormalizeScope(l.Scope)]; len(rels) > 0 {
+					cp := append([]string(nil), rels...)
+					sort.Strings(cp)
+					sb.WriteByte('[')
+					sb.WriteString(strings.Join(cp, ","))
+					sb.WriteByte(']')
+				}
 			}
 		}
 	}
 	return sb.String()
+}
+
+func (s *Service) hasAnyUnsentPathScopedFacts(ctx context.Context, sid string, targets []hookWorkspaceTarget) bool {
+	if s == nil || s.mem == nil {
+		return false
+	}
+	for _, t := range targets {
+		layers := t.Layers
+		if len(layers) == 0 {
+			layers = []domain.ScopeLayer{{Scope: t.Scope, RepoDir: t.RepoDir}}
+		}
+		hasProject := false
+		for _, l := range layers {
+			if strings.HasPrefix(domain.NormalizeScope(l.Scope), "project:") {
+				hasProject = true
+				break
+			}
+		}
+		if s.mem.HasUnsentPathScopedFacts(ctx, sid, memory.ChainLoadOptions{
+			Layers:         layers,
+			IncludeGlobal:  hasProject,
+			FilterPaths:    true,
+			ActiveRelPaths: t.ActiveRelPaths,
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, codec AgentCodec, targets []hookWorkspaceTarget, sid string) (string, int, error) {
@@ -582,10 +655,16 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 	}
 
 	ctx, combinedTask, compacted := s.prepareContextTurn(ctx, ev, sid, isStart)
-	stateSig := buildTargetsStateSig(targets)
-	if !isStart && !compacted && ev.Raw.InvocationNum > 0 && !s.mem.IsAutoGitSyncEnabled() &&
-		s.mem.CanSkipMidTurnContext(ctx, sid, ev.Prompt, stateSig) {
-		return codec.FormatEmpty()
+	stateSig := buildTargetsStateSig(targets, true)
+	baseSig := buildTargetsStateSig(targets, false)
+	if !isStart && !compacted && ev.Raw.InvocationNum > 0 && !s.mem.IsAutoGitSyncEnabled() {
+		if s.mem.CanSkipMidTurnContext(ctx, sid, ev.Prompt, stateSig) {
+			return codec.FormatEmpty()
+		}
+		if s.mem.CanSkipMidTurnBaseContext(ctx, sid, ev.Prompt, baseSig) && !s.hasAnyUnsentPathScopedFacts(ctx, sid, targets) {
+			s.mem.RecordMidTurnContextStamp(ctx, sid, ev.Prompt, stateSig, baseSig)
+			return codec.FormatEmpty()
+		}
 	}
 	refreshSession := isStart || compacted
 	if isStart {
@@ -624,7 +703,7 @@ func (s *Service) runContextHook(ctx context.Context, ev NormalizedHookEvent, co
 		bodyParts = append(bodyParts, setupMsg)
 	}
 	if !isStart && engineReady && allTargetsOK && strings.TrimSpace(ev.Prompt) != "" {
-		s.mem.RecordMidTurnContextStamp(ctx, sid, ev.Prompt, stateSig)
+		s.mem.RecordMidTurnContextStamp(ctx, sid, ev.Prompt, stateSig, baseSig)
 	}
 
 	if !isStart && !anyNewFacts && !anySyncMsg {

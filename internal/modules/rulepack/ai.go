@@ -206,6 +206,7 @@ func (s *Service) PromoteLocalMemory(ctx context.Context, localMemoryID int64, r
 		Category:    rec.Category,
 		SubCategory: rec.SubCategory,
 		Tags:        rec.Tags,
+		Paths:       rec.Paths,
 		Content:     rec.Content,
 		Pinned:      rec.Pinned,
 	}
@@ -217,6 +218,9 @@ func (s *Service) PromoteLocalMemory(ctx context.Context, localMemoryID int64, r
 		}
 	}
 	prop, err := s.DraftProposalFromText(ctx, targetScope, repoDir, src.Content, src.Category, src.SubCategory)
+	if len(prop.Paths) == 0 && len(rec.Paths) > 0 {
+		prop.Paths = domain.NormalizePathGlobs(rec.Paths)
+	}
 	return prop, src, err
 }
 

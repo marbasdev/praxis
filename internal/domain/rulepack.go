@@ -22,21 +22,22 @@ const (
 )
 
 type TeamRule struct {
-	RuleKey           string `json:"rule_key"`
-	Scope             string `json:"scope,omitempty"`
-	Category          string `json:"category"`
-	SubCategory       string `json:"sub_category,omitempty"`
-	Pinned            bool   `json:"pinned"`
-	Title             string `json:"title"`
-	Why               string `json:"why"`
-	How               string `json:"how"`
-	Where             string `json:"where,omitempty"`
-	AddedBy           string `json:"added_by"`
-	AddedAt           string `json:"added_at"`
-	FileHash          string `json:"file_hash,omitempty"`
-	SortOrder         int    `json:"sort_order,omitempty"`
-	Resolution        string `json:"resolution,omitempty"`
-	LocalOverrideNote string `json:"local_override_note,omitempty"`
+	RuleKey           string   `json:"rule_key"`
+	Scope             string   `json:"scope,omitempty"`
+	Category          string   `json:"category"`
+	SubCategory       string   `json:"sub_category,omitempty"`
+	Paths             []string `json:"paths,omitempty"`
+	Pinned            bool     `json:"pinned"`
+	Title             string   `json:"title"`
+	Why               string   `json:"why"`
+	How               string   `json:"how"`
+	Where             string   `json:"where,omitempty"`
+	AddedBy           string   `json:"added_by"`
+	AddedAt           string   `json:"added_at"`
+	FileHash          string   `json:"file_hash,omitempty"`
+	SortOrder         int      `json:"sort_order,omitempty"`
+	Resolution        string   `json:"resolution,omitempty"`
+	LocalOverrideNote string   `json:"local_override_note,omitempty"`
 }
 
 func (r TeamRule) DisplayContent() string {
@@ -65,24 +66,26 @@ func (r TeamRule) ToFact(virtualID int64) Fact {
 		RuleKey:     r.RuleKey,
 		Category:    r.Category,
 		SubCategory: r.SubCategory,
+		Paths:       NormalizePathGlobs(r.Paths),
 		Content:     r.DisplayContent(),
 		Pinned:      true,
 	}
 }
 
 type RulePlacementProposal struct {
-	RuleKey     string `json:"rule_key,omitempty"`
-	Category    string `json:"category"`
-	SubCategory string `json:"sub_category,omitempty"`
-	Pinned      bool   `json:"pinned,omitempty"`
-	Title       string `json:"title"`
-	Why         string `json:"why,omitempty"`
-	How         string `json:"how,omitempty"`
-	Where       string `json:"where,omitempty"`
-	AddedBy     string `json:"added_by"`
-	AddedAt     string `json:"added_at"`
-	AfterKey    string `json:"after_key,omitempty"`
-	BaseHash    string `json:"base_hash,omitempty"`
+	RuleKey     string   `json:"rule_key,omitempty"`
+	Category    string   `json:"category"`
+	SubCategory string   `json:"sub_category,omitempty"`
+	Paths       []string `json:"paths,omitempty"`
+	Pinned      bool     `json:"pinned,omitempty"`
+	Title       string   `json:"title"`
+	Why         string   `json:"why,omitempty"`
+	How         string   `json:"how,omitempty"`
+	Where       string   `json:"where,omitempty"`
+	AddedBy     string   `json:"added_by"`
+	AddedAt     string   `json:"added_at"`
+	AfterKey    string   `json:"after_key,omitempty"`
+	BaseHash    string   `json:"base_hash,omitempty"`
 }
 
 func (p RulePlacementProposal) ToTeamRule(scope string) TeamRule {
@@ -99,6 +102,7 @@ func (p RulePlacementProposal) ToTeamRule(scope string) TeamRule {
 		Scope:       sc,
 		Category:    cat,
 		SubCategory: NormalizeSubCategory(p.SubCategory),
+		Paths:       NormalizePathGlobs(p.Paths),
 		Pinned:      true,
 		Title:       title,
 		Why:         cleanSingleLine(p.Why),

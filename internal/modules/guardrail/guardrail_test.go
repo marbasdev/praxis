@@ -987,10 +987,14 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 			refineCalls++
 			out := make([]domain.GuardrailRuleRefinement, 0, len(items))
 			for _, it := range items {
+				var sugPaths []string
+				if it.Rule.ID == 1 {
+					sugPaths = []string{"internal/app/**"}
+				}
 				out = append(out, domain.GuardrailRuleRefinement{
 					ID: it.Rule.ID, Scope: it.Rule.Scope, Category: it.Rule.Category, SubCategory: it.Rule.SubCategory,
 					Pinned: it.Rule.Pinned, HitCount: it.HitCount, OriginalContent: it.Rule.Content,
-					RefinedContent: it.Rule.Content + " (대신 표준 헬퍼 사용)", Reason: "대안 명시", SampleSnippets: it.Snippets,
+					RefinedContent: it.Rule.Content + " (대신 표준 헬퍼 사용)", SuggestedPaths: sugPaths, Reason: "대안 명시", SampleSnippets: it.Snippets,
 				})
 			}
 			return out, nil
@@ -1036,8 +1040,8 @@ func TestGuardrailRuleRefinementsAggregationIsolationAndApply(t *testing.T) {
 		t.Fatalf("ApplyRuleRefinements failed: applied=%d skipped=%d err=%v", applied, skipped, err)
 	}
 	recs, _ := st.mem.GetRecordsByIDs(ctx, []int64{1})
-	if len(recs) != 1 || !recs[0].Pinned || !strings.Contains(recs[0].Content, "대신 표준 헬퍼 사용") {
-		t.Fatalf("expected rule #1 updated in place preserving Pinned=true, got: %+v", recs)
+	if len(recs) != 1 || !recs[0].Pinned || !strings.Contains(recs[0].Content, "대신 표준 헬퍼 사용") || len(recs[0].Paths) != 1 || recs[0].Paths[0] != "internal/app/**" {
+		t.Fatalf("expected rule #1 updated in place preserving Pinned=true and SuggestedPaths, got: %+v", recs)
 	}
 	if deltaOut, _ := st.mem.QuerySessionMemory(sessCtx, "sess-refine-delta", "check logging", "", "project:demo", false); !strings.Contains(deltaOut, "Updated #1") {
 		t.Fatalf("expected active session to receive in-place Updated #1 delta, got:\n%s", deltaOut)

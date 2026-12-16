@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"praxis/internal/domain"
+	"praxis/internal/modules/memory"
 	"praxis/internal/testkit"
 )
 
@@ -803,6 +804,41 @@ func TestStopMultiRepoCleanupScopeGroupingDedupAndFilePinpoint(t *testing.T) {
 		turn2, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 2})
 		if out2, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turn2, repo); err != nil || !strings.Contains(out2, "Updated #") {
 			t.Fatalf("expected mid-turn rule update to invalidate fast-path and deliver delta, got %q err=%v", out2, err)
+		}
+
+		repoScope := "project:" + strings.ToLower(filepath.Base(repo))
+		if _, err := st.mem.CommitMemoryFull(ctx, "Sync i18n keys in both locales", "convention", "ui", "", repoScope, memory.CommitOptions{
+			Paths:        []string{"internal/ui/**"},
+			UserApproved: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		turnNoPath, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 3})
+		if outNP, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turnNoPath, repo); err != nil || strings.Contains(outNP, "Sync i18n keys") {
+			t.Fatalf("expected path-scoped rule to stay unloaded before touching internal/ui/**, got %q err=%v", outNP, err)
+		}
+		uiFile := filepath.Join(repo, "internal", "ui", "i18n.go")
+		readUI, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-mcp", "workspacePaths": []string{repo},
+			"toolCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": uiFile}},
+		})
+		if out, _, err := st.gr.ExecuteHook(ctx, "antigravity-pretool", readUI, repo); err != nil || out != `{"decision":"allow"}` {
+			t.Fatalf("expected read_file pretool allow, got %q err=%v", out, err)
+		}
+		turnWithPath, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 4})
+		if outWP, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turnWithPath, repo); err != nil || !strings.Contains(outWP, "Sync i18n keys") || strings.Contains(outWP, "(paths:") {
+			t.Fatalf("expected Antigravity next PreInvocation turn to JIT-inject compact path-scoped rule, got %q err=%v", outWP, err)
+		}
+		turnAfterPath, _ := json.Marshal(map[string]any{"conversationId": "conv-mcp", "workspacePaths": []string{repo}, "lastUserInput": "Refactor symbol safely", "invocationNum": 5})
+		if outAP, _, err := st.gr.ExecuteHook(ctx, "antigravity-turn", turnAfterPath, repo); err != nil || outAP != "{}" {
+			t.Fatalf("expected subsequent step after JIT path injection to fast-path '{}', got %q err=%v", outAP, err)
+		}
+		claudeReadUI, _ := json.Marshal(map[string]any{
+			"session_id": "claude-jit-path", "cwd": repo, "tool_name": "Read",
+			"tool_input": map[string]any{"file_path": uiFile},
+		})
+		if outClaude, _, err := st.gr.ExecuteHook(ctx, "claude-pretool", claudeReadUI, repo); err != nil || !strings.Contains(outClaude, "Sync i18n keys") {
+			t.Fatalf("expected Claude PreToolUse to JIT-inject path-scoped rule on first read, got %q err=%v", outClaude, err)
 		}
 
 		readMCP, _ := json.Marshal(map[string]any{

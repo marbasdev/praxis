@@ -231,14 +231,15 @@ func (e *schemaEvaluator) SuggestGuardrailRefinements(ctx context.Context, scope
 	var sb strings.Builder
 	fmt.Fprintf(&sb, `Scope: %s
 Inspect the active rules below together with real blocked action snippets from guardrail_logs.
-Suggest a bounded, surgical "refined_content" ONLY for rules where wording friction is evident:
+Suggest a bounded, surgical "refined_content" (and optional "suggested_paths") ONLY where wording friction or missing path scoping is evident:
 1. Missing executable alternative: if a rule only says "do not use X" and agents repeatedly hit it, add the concrete approved tool/path/API alternative ("instead use Y") alongside the specific forbidden anti-pattern.
-2. Ambiguous trigger boundary: if a rule's phrasing is overly broad compared to its clear failure mechanism, tighten the exact trigger condition without weakening any security or architectural invariant.
+2. Ambiguous trigger boundary: tighten overly broad phrasing to the exact failure mechanism without weakening any security or architectural invariant.
+3. Anti-bloat compression & path scoping: compress verbose phrasing so the rule stays compact, and if a project:* rule targets specific code directories/extensions rather than general chat, return concise repo-relative path globs in "suggested_paths" (e.g. ["internal/transport/http/**"] or ["**/*.go"]); otherwise return [].
 Rules:
-- Bounded Edit: preserve existing working constraints in the rule; edit ONLY the ambiguous clause or missing remedy rather than rewriting unrelated parts.
-- OMIT rules whose current wording is already clear and actionable (when the blocked snippet was simply a genuine violation that should stay blocked).
+- Bounded Edit: preserve existing working constraints; edit ONLY the ambiguous clause, missing remedy, or redundant wording.
+- OMIT rules whose current wording and path scoping are already clear and compact.
 - Write "refined_content" and "reason" in the EXACT SAME LANGUAGE as the original rule (never translate).
-- Keep "refined_content" a single concise sentence (<= 220 chars, no newlines) and "reason" <= 60 chars.
+- Keep "refined_content" a single concise sentence (<= 180 chars, no newlines, never longer than max(180, original length)) and "reason" <= 60 chars.
 - Never weaken core security, isolation, or safety constraints.
 
 Rules & Blocked Snippets:
@@ -250,7 +251,11 @@ Rules & Blocked Snippets:
 		if it.Rule.SubCategory != "" {
 			cat += "/" + it.Rule.SubCategory
 		}
-		fmt.Fprintf(&sb, "- [#%d] (%s · %s · blocked %dx) %s\n", it.Rule.ID, it.Rule.Scope, cat, it.HitCount, it.Rule.Content)
+		pathMeta := ""
+		if len(it.Rule.Paths) > 0 {
+			pathMeta = " · paths: " + strings.Join(it.Rule.Paths, ", ")
+		}
+		fmt.Fprintf(&sb, "- [#%d] (%s · %s%s · blocked %dx) %s\n", it.Rule.ID, it.Rule.Scope, cat, pathMeta, it.HitCount, it.Rule.Content)
 		for sIdx, snip := range it.Snippets {
 			fmt.Fprintf(&sb, "  snippet %d: %s\n", sIdx+1, domain.CollapseSingleLine(snip))
 		}
@@ -261,16 +266,18 @@ Rules & Blocked Snippets:
 		"id":              map[string]any{"type": d.t("integer")},
 		"refined_content": map[string]any{"type": d.t("string")},
 		"reason":          map[string]any{"type": d.t("string")},
-	}, []string{"id", "refined_content", "reason"})
+		"suggested_paths": map[string]any{"type": d.t("array"), "items": map[string]any{"type": d.t("string")}},
+	}, []string{"id", "refined_content", "reason", "suggested_paths"})
 	schema := d.obj(map[string]any{
 		"items": map[string]any{"type": d.t("array"), "items": itemSchema},
 	}, []string{"items"})
 
 	var parsed struct {
 		Items []struct {
-			ID             int64  `json:"id"`
-			RefinedContent string `json:"refined_content"`
-			Reason         string `json:"reason"`
+			ID             int64    `json:"id"`
+			RefinedContent string   `json:"refined_content"`
+			Reason         string   `json:"reason"`
+			SuggestedPaths []string `json:"suggested_paths"`
 		} `json:"items"`
 	}
 	if _, err := e.tr.CallJSON(ctx, sb.String(), schema, &parsed); err != nil {
@@ -289,11 +296,21 @@ Rules & Blocked Snippets:
 		}
 		refined := domain.CollapseSingleLine(it.RefinedContent)
 		orig := domain.CollapseSingleLine(src.Rule.Content)
-		if refined == "" || refined == orig {
+		var sugPaths []string
+		if strings.HasPrefix(domain.NormalizeScope(src.Rule.Scope), "project:") {
+			sugPaths = domain.NormalizePathGlobs(it.SuggestedPaths)
+		}
+		existingPaths := domain.NormalizePathGlobs(src.Rule.Paths)
+		pathsChanged := len(sugPaths) > 0 && strings.Join(sugPaths, "\x00") != strings.Join(existingPaths, "\x00")
+		if refined == "" && pathsChanged {
+			refined = orig
+		}
+		if refined == "" || (refined == orig && !pathsChanged) {
 			continue
 		}
-		if runes := []rune(refined); len(runes) > 260 {
-			refined = strings.TrimSpace(string(runes[:260]))
+		maxRunes := max(180, min(220, len([]rune(orig))))
+		if runes := []rune(refined); len(runes) > maxRunes {
+			refined = strings.TrimSpace(string(runes[:maxRunes]))
 		}
 		seen[it.ID] = true
 		out = append(out, domain.GuardrailRuleRefinement{
@@ -305,6 +322,7 @@ Rules & Blocked Snippets:
 			HitCount:        src.HitCount,
 			OriginalContent: src.Rule.Content,
 			RefinedContent:  refined,
+			SuggestedPaths:  sugPaths,
 			Reason:          domain.CollapseSingleLine(it.Reason),
 			SampleSnippets:  src.Snippets,
 		})

@@ -430,9 +430,11 @@ func registerSSRCalibrateRoutes(mux *http.ServeMux, d Deps) {
 			if txt == "" {
 				continue
 			}
+			rawPaths := strings.TrimSpace(r.FormValue("item_" + idxStr + "_paths"))
 			items = append(items, domain.GuardrailRuleRefinement{
 				ID:             id,
 				RefinedContent: txt,
+				SuggestedPaths: domain.NormalizePathGlobs([]string{rawPaths}),
 			})
 		}
 		dismissed := make(map[int64]int64)

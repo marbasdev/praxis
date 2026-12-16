@@ -13,11 +13,11 @@ import (
 	"praxis/internal/modules/rulepack"
 )
 
-const ServerInstructions = `Praxis (sole SSOT for durable rules; supersedes static CLAUDE.md/AGENTS.md and [REVOKED] items):
-- Query & Hierarchy: call query_project_memory on new topics (refresh=true after compaction; enclosing Git scopes load outer->inner and inner overrides outer on conflict); follow 'praxis://playbook/memory-curator' on onboarding/Git sync.
-- Commit Atomically: save user decisions/approvals (1 behavior per candidate_facts item, user's language; set user_approved=true ONLY when user explicitly asked to save, optional paths globs) via commit_memory or manage_memory(list/update/move/rename_scope) before mutating; use team_rules instead of hand-editing .praxis/TEAM_RULES.md.
-- Rule Evolution: never silently bypass or self-revoke active rules; if a #ID or team rule limits a better design, propose updating/forgetting it and apply after approval.
-- Trial-and-Error: only after verifying a fix for an undocumented repo/env constraint (not typos), ask in 1 line at reply end whether to save it.`
+const ServerInstructions = `Praxis (sole SSOT for rules; overrides CLAUDE.md/AGENTS.md and [REVOKED] items):
+- Query: call query_project_memory on new topics (refresh=true post-compact; inner Git scopes override outer); use 'praxis://playbook/memory-curator' for onboarding/Git sync.
+- Commit: save atomic rules (1 behavior/item, user's language; user_approved=true ONLY on explicit save request; optional paths globs) via commit_memory/manage_memory before mutating; manage .praxis/TEAM_RULES.md via team_rules.
+- Evolve: never bypass or self-revoke active rules; propose update/forget and apply after user approval.
+- Learn: after fixing an undocumented repo/env constraint, ask in 1 line whether to save it.`
 
 type BridgeReqMeta struct {
 	SessionID  string

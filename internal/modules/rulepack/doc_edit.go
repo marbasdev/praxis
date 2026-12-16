@@ -28,13 +28,17 @@ func FormatRule(r domain.TeamRule) []string {
 	if sub := domain.NormalizeSubCategory(r.SubCategory); sub != "" {
 		subPart = fmt.Sprintf("(`%s`) ", sub)
 	}
+	pathPart := ""
+	if normPaths := domain.NormalizePathGlobs(r.Paths); len(normPaths) > 0 {
+		pathPart = fmt.Sprintf("(paths: %s) ", strings.Join(normPaths, ", "))
+	}
 	title := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(r.Title))
 	author := domain.NormalizeGitHandle(r.AddedBy)
 	if author == "" {
 		author = strings.TrimSpace(r.AddedBy)
 	}
 	return []string{
-		fmt.Sprintf("- %s%s · `%s` · `%s`", subPart, title, author, strings.TrimSpace(r.AddedAt)),
+		fmt.Sprintf("- %s%s%s · `%s` · `%s`", subPart, pathPart, title, author, strings.TrimSpace(r.AddedAt)),
 	}
 }
 
@@ -174,6 +178,7 @@ func ReplaceRuleByKey(raw []byte, scope, targetKey string, updated domain.TeamRu
 	target := domain.NormalizeRuleKey(targetKey)
 	updated.Category = domain.NormalizeCategoryForScope(sc, updated.Category)
 	updated.SubCategory = domain.NormalizeSubCategory(updated.SubCategory)
+	updated.Paths = domain.NormalizePathGlobs(updated.Paths)
 	updated.Title = strings.Join(strings.Fields(strings.TrimSpace(updated.Title)), " ")
 	if domain.NormalizeRuleKey(updated.RuleKey) == "" {
 		updated.RuleKey = domain.ComputeRuleKey(updated.Category, updated.Title)
@@ -209,6 +214,7 @@ func ReplaceRuleByKey(raw []byte, scope, targetKey string, updated domain.TeamRu
 					RuleKey:     updated.RuleKey,
 					Category:    updated.Category,
 					SubCategory: updated.SubCategory,
+					Paths:       updated.Paths,
 					Pinned:      true,
 					Title:       updated.Title,
 					AddedBy:     updated.AddedBy,

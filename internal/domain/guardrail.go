@@ -80,6 +80,7 @@ type GuardrailRuleRefinement struct {
 	MaxLogID        int64    `json:"max_log_id,omitempty"`
 	OriginalContent string   `json:"original_content"`
 	RefinedContent  string   `json:"refined_content"`
+	SuggestedPaths  []string `json:"suggested_paths,omitempty"`
 	Reason          string   `json:"reason"`
 	SampleSnippets  []string `json:"sample_snippets,omitempty"`
 }

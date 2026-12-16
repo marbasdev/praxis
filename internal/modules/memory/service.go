@@ -48,6 +48,7 @@ type relEvalCacheEntry struct {
 type midTurnContextStamp struct {
 	prompt    string
 	scopesSig string
+	baseSig   string
 	busSeq    uint64
 	noticeSeq uint64
 }
@@ -588,7 +589,7 @@ func formatFactLine(f domain.Fact, suffix string, compact bool) string {
 		catLabel = f.Category + "/" + f.SubCategory
 	}
 	pathPart := ""
-	if len(f.Paths) > 0 {
+	if !compact && len(f.Paths) > 0 {
 		pathPart = fmt.Sprintf(" (paths: %s)", strings.Join(f.Paths, ", "))
 	}
 	var line string

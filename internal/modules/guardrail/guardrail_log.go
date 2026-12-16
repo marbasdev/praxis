@@ -390,6 +390,7 @@ func (s *Service) SuggestRuleRefinements(ctx context.Context, rawScope string, f
 					Scope:       r.Scope,
 					Category:    r.Category,
 					SubCategory: r.SubCategory,
+					Paths:       r.Paths,
 					Content:     r.Content,
 					Pinned:      r.Pinned,
 				},
@@ -469,7 +470,11 @@ func (s *Service) ApplyRuleRefinements(ctx context.Context, items []domain.Guard
 		if it.ID <= 0 || txt == "" {
 			continue
 		}
-		if err := s.mem.UpdateMemoryFull(ctx, it.ID, "", "", nil, txt, nil); err != nil {
+		var pathsArgs [][]string
+		if normPaths := domain.NormalizePathGlobs(it.SuggestedPaths); len(normPaths) > 0 {
+			pathsArgs = [][]string{normPaths}
+		}
+		if err := s.mem.UpdateMemoryFull(ctx, it.ID, "", "", nil, txt, nil, pathsArgs...); err != nil {
 			return updated, 0, err
 		}
 		appliedIDs[it.ID] = true

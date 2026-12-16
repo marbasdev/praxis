@@ -32,25 +32,33 @@ func (s *Service) rememberRepo(ctx context.Context, scope, repoDir string) {
 	}
 }
 
-func (s *Service) collectJITSubScopeContext(ctx context.Context, ev NormalizedHookEvent, target hookWorkspaceTarget, sid string, newlyAdded []string) string {
-	if ev.Phase != domain.HookPhasePreTool || ev.Agent != "claude" || len(newlyAdded) == 0 || s.mem == nil {
+func (s *Service) collectJITSubScopeContext(ctx context.Context, ev NormalizedHookEvent, target hookWorkspaceTarget, sid string, newlyAdded []string, hasNewPaths bool) string {
+	if ev.Phase != domain.HookPhasePreTool || ev.Agent != "claude" || (len(newlyAdded) == 0 && !hasNewPaths) || s.mem == nil {
 		return ""
-	}
-	engineReady, _ := s.CheckEngineReadiness(ctx)
-	task := ""
-	if engineReady {
-		task = ev.Prompt
 	}
 	layers := target.Layers
 	if len(layers) == 0 {
 		layers = []domain.ScopeLayer{{Scope: target.Scope, RepoDir: target.RepoDir}}
 	}
-	qOut, err := s.mem.QuerySessionMemoryChain(ctx, sid, task, "", memory.ChainLoadOptions{
+	loadOpts := memory.ChainLoadOptions{
 		Layers:         layers,
 		IncludeGlobal:  true,
 		FilterPaths:    true,
 		ActiveRelPaths: target.ActiveRelPaths,
-	}, false)
+	}
+	hasUnsentPaths := s.mem.HasUnsentPathScopedFacts(ctx, sid, loadOpts)
+	if len(newlyAdded) == 0 && !hasUnsentPaths {
+		return ""
+	}
+	engineReady, _ := s.CheckEngineReadiness(ctx)
+	task := ""
+	if engineReady {
+		task = domain.FirstNonEmpty(ev.Prompt, s.mem.ActiveTurnInput(ctx, ev.SessionID, target.Scope))
+		if task == "" && hasUnsentPaths {
+			task = ev.TargetPath
+		}
+	}
+	qOut, err := s.mem.QuerySessionMemoryChain(ctx, sid, task, "", loadOpts, false)
 	if err != nil {
 		return ""
 	}
@@ -74,6 +82,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 	}
 
 	var newlyAddedScopes []string
+	hasNewPaths := false
 	for _, l := range layers {
 		s.rememberRepo(ctx, l.Scope, l.RepoDir)
 		_ = s.EnsureRepoPreCommitHook(ctx, sid, l.Scope, l.RepoDir, false)
@@ -91,6 +100,8 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 			touchedLayers[i] = domain.ScopeLayer{Scope: l.Scope, Role: rl, RepoDir: l.RepoDir}
 		}
 		newlyAddedScopes = s.mem.RecordSessionWorkspaceLayers(ctx, ev.SessionID, touchedLayers, false)
+		hasNewPaths = s.mem.RecordSessionActivePaths(ctx, ev.SessionID, target.ActiveRelPaths)
+		target.ActiveRelPaths = mergeActiveRelPaths(target.ActiveRelPaths, s.mem.LoadSessionActivePaths(ctx, ev.SessionID))
 	}
 
 	plan := extractPlanFromEvent(ev)
@@ -128,7 +139,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 		}
 	}
 	if plan == "" && len(stagedSections) == 0 {
-		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes, hasNewPaths))
 	}
 	hookStart := time.Now()
 	toolName := ev.ToolName
@@ -171,7 +182,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 		if ev.ClientCtx == nil || !ev.ClientCtx.RemoteManagedEdit {
 			s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
 		}
-		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes, hasNewPaths))
 	}
 
 	var (
@@ -222,7 +233,7 @@ func (s *Service) runGuardrailHook(ctx context.Context, ev NormalizedHookEvent, 
 				s.recordPendingTurnEdits(ctx, sid, scope, repoDir, domain.FirstNonEmpty(rootDir, repoDir), toolName, ev, plan)
 			}
 		}
-		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes))
+		return codec.FormatAllowPreToolWithContext(s.collectJITSubScopeContext(ctx, ev, target, sid, newlyAddedScopes, hasNewPaths))
 	}
 	if verifyErr != nil {
 		return codec.FormatDenyPreTool("guardrail verification failed under fail-closed policy")

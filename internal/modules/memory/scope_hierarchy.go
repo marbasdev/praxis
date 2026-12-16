@@ -316,6 +316,127 @@ func (s *Service) LoadSessionWorkspaceLayers(ctx context.Context, sessionID stri
 	return out
 }
 
+const maxSessionActivePathsPerScope = 64
+
+func cleanSessionRelPaths(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		p := strings.TrimSpace(strings.ReplaceAll(item, "\\", "/"))
+		for strings.HasPrefix(p, "./") {
+			p = strings.TrimPrefix(p, "./")
+		}
+		p = strings.Trim(p, "/")
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, "/../") {
+			continue
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *Service) RecordSessionActivePaths(ctx context.Context, sessionID string, relPathsByScope map[string][]string) bool {
+	sessionID = domain.ScopedSessionID(ctx, sessionID)
+	if s == nil || s.db == nil || sessionID == "" || len(relPathsByScope) == 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	addedAny := false
+
+	for rawScope, rawPaths := range relPathsByScope {
+		sc := domain.NormalizeScope(rawScope)
+		if !strings.HasPrefix(sc, "project:") {
+			continue
+		}
+		incoming := cleanSessionRelPaths(rawPaths)
+		if len(incoming) == 0 {
+			continue
+		}
+		var encodedExisting string
+		var existed bool
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COALESCE(active_paths, '') FROM session_workspaces WHERE session_id = ? AND scope = ?`,
+			sessionID, sc).Scan(&encodedExisting); err == nil {
+			existed = true
+		}
+		merged := cleanSessionRelPaths(domain.DecodePathGlobs(encodedExisting))
+		seen := make(map[string]bool, len(merged)+len(incoming))
+		for _, p := range merged {
+			seen[p] = true
+		}
+		addedScope := false
+		for _, p := range incoming {
+			if !seen[p] {
+				seen[p] = true
+				merged = append(merged, p)
+				addedScope = true
+			}
+		}
+		if !addedScope && existed {
+			continue
+		}
+		if len(merged) > maxSessionActivePathsPerScope {
+			merged = merged[len(merged)-maxSessionActivePathsPerScope:]
+		}
+		encoded := domain.EncodePathGlobs(merged)
+		if existed {
+			_, _ = s.db.ExecContext(ctx,
+				`UPDATE session_workspaces SET active_paths = ?, updated_at = ? WHERE session_id = ? AND scope = ?`,
+				encoded, now, sessionID, sc)
+		} else {
+			var maxSeq int
+			_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM session_workspaces WHERE session_id = ?`, sessionID).Scan(&maxSeq)
+			_, _ = s.db.ExecContext(ctx, `
+				INSERT INTO session_workspaces (session_id, scope, role, repo_path, active_paths, seq, updated_at)
+				VALUES (?, ?, 'touched', '', ?, ?, ?)
+				ON CONFLICT(session_id, scope) DO UPDATE SET
+					active_paths = excluded.active_paths,
+					updated_at = excluded.updated_at
+			`, sessionID, sc, encoded, maxSeq+1, now)
+		}
+		if addedScope {
+			addedAny = true
+		}
+	}
+	return addedAny
+}
+
+func (s *Service) LoadSessionActivePaths(ctx context.Context, sessionID string) map[string][]string {
+	sessionID = domain.ScopedSessionID(ctx, sessionID)
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT scope, COALESCE(active_paths, '')
+		FROM session_workspaces
+		WHERE session_id = ? AND COALESCE(active_paths, '') <> ''
+	`, sessionID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out map[string][]string
+	for rows.Next() {
+		var sc, enc string
+		if rows.Scan(&sc, &enc) == nil {
+			paths := cleanSessionRelPaths(domain.DecodePathGlobs(enc))
+			if len(paths) > 0 {
+				if out == nil {
+					out = make(map[string][]string)
+				}
+				out[domain.NormalizeScope(sc)] = paths
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) RenameScope(ctx context.Context, rawFromScope, rawToScope string) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("memory service is unavailable")
